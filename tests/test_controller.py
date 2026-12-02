@@ -212,6 +212,33 @@ class ControllerTests(ControllerCase):
         self.vc.move_to.assert_not_awaited()
         self.music.kick.assert_called_once()
 
+    async def test_soundboard_follow_can_move_active_player_and_retains_its_state(self):
+        channel = Mock(spec=discord.VoiceChannel, id=5)
+        self.guild.afk_channel = None
+        member = SimpleNamespace(voice=SimpleNamespace(channel=channel))
+        current = self.music.current = track('current')
+        queued = self.music.queue = [track('next')]
+        self.vc.move_to = AsyncMock()
+        for playing, paused, loading in ((True, False, False), (False, True, False), (False, False, True)):
+            with self.subTest(playing=playing, paused=paused, loading=loading):
+                self.vc.is_playing = lambda: playing
+                self.vc.is_paused = lambda: paused
+                self.music.loading = loading
+                with self.assertRaises(ValueError):
+                    await self.music.connect(member)
+                await self.music.connect(member, follow=True)
+        self.assertEqual(self.vc.move_to.await_count, 3)
+        self.vc.move_to.assert_awaited_with(channel)
+        self.assertIs(self.music.current, current)
+        self.assertIs(self.music.queue, queued)
+        member.voice = None
+        with self.assertRaises(ValueError):
+            await self.music.connect(member, follow=True)
+        member.voice = SimpleNamespace(channel=channel)
+        self.guild.afk_channel = channel
+        with self.assertRaises(ValueError):
+            await self.music.connect(member, follow=True)
+
     async def test_voice_fallback_uses_discord_order_and_skips_unavailable_channels(self):
         def voice_channel(*, members=(), limit=0, connect=True):
             channel = Mock(spec=discord.VoiceChannel, members=members, user_limit=limit,
@@ -399,6 +426,37 @@ class ControllerTests(ControllerCase):
         self.assertIsNone(self.music.current)
         self.assertFalse(self.music.loading)
         self.assertFalse(self.music.queue)
+
+    async def test_voice_move_does_not_make_the_watchdog_end_the_song(self):
+        row = track('https://youtu.be/4tk1He_HFjE')
+        self.music.queue = [row]
+        started = asyncio.Event()
+        completion = None
+
+        def play(source, after):
+            nonlocal completion
+            completion = after
+            started.set()
+
+        self.vc.play = play
+        with patch('music_service.yt_dlp.YoutubeDL', FakeDownloader), patch(
+            'music_service.discord.FFmpegOpusAudio', return_value=SimpleNamespace(cleanup=lambda: None),
+        ):
+            worker = asyncio.create_task(self.music.advance())
+            try:
+                await asyncio.wait_for(started.wait(), 3)
+                async with self.music.connect_lock:
+                    self.vc.is_connected = lambda: False
+                    await asyncio.sleep(1.1)
+                    self.assertIs(self.music.current, row)
+                    self.assertFalse(worker.done())
+            finally:
+                self.vc.is_connected = lambda: True
+                if completion:
+                    completion(None)
+                else:
+                    worker.cancel()
+                await asyncio.wait_for(worker, 3)
 
     async def test_all_music_slash_commands_register_on_shared_controller(self):
         import discord

@@ -24,7 +24,7 @@ class JoinSoundboardTests(unittest.IsolatedAsyncioTestCase):
         self.member = SimpleNamespace(id=123, bot=False, guild=self.guild,
                                       voice=SimpleNamespace(channel=self.channel))
 
-        async def connect(member):
+        async def connect(member, *, follow=False):
             self.guild.voice_client = SimpleNamespace(channel=member.voice.channel, is_connected=lambda: True)
 
         self.music = SimpleNamespace(connect=AsyncMock(side_effect=connect), connect_lock=asyncio.Lock(), changed=Mock())
@@ -36,12 +36,12 @@ class JoinSoundboardTests(unittest.IsolatedAsyncioTestCase):
     async def test_join_connects_then_uses_discord_soundboard(self):
         self.bot.add_listener.assert_called_once_with(self.listener, 'on_voice_state_update')
         await self.listener(self.member, self.before, self.after)
-        self.music.connect.assert_awaited_once_with(self.member)
+        self.music.connect.assert_awaited_once_with(self.member, follow=True)
         self.channel.send_sound.assert_awaited_once_with(self.sound)
         self.music.changed.assert_called_once()
 
-    async def test_mute_changes_moves_leaves_and_other_members_do_not_trigger(self):
-        for before, after in ((self.channel, self.channel), (object(), self.channel), (self.channel, None)):
+    async def test_mute_changes_leaves_and_other_members_do_not_trigger(self):
+        for before, after in ((self.channel, self.channel), (self.channel, None)):
             await self.listener(self.member, SimpleNamespace(channel=before), SimpleNamespace(channel=after))
         self.member.id = 999
         await self.listener(self.member, self.before, self.after)
@@ -77,18 +77,18 @@ class JoinSoundboardTests(unittest.IsolatedAsyncioTestCase):
         self.music.connect.assert_not_awaited()
         self.member.voice = SimpleNamespace(channel=self.channel)
 
-        async def departed(member):
+        async def departed(member, *, follow=False):
             member.voice = None
 
         self.music.connect.side_effect = departed
         await self.listener(self.member, self.before, self.after)
         self.channel.send_sound.assert_not_awaited()
 
-    async def test_busy_player_error_is_handled_without_moving_or_playing(self):
-        self.music.connect.side_effect = ValueError('Kirbo is playing music in another channel.')
-        with self.assertLogs('join_soundboard', level='WARNING'):
-            await self.listener(self.member, self.before, self.after)
-        self.channel.send_sound.assert_not_awaited()
+    async def test_channel_switch_follows_and_replays_the_sound(self):
+        self.before.channel = Mock(spec=discord.VoiceChannel)
+        await self.listener(self.member, self.before, self.after)
+        self.music.connect.assert_awaited_once_with(self.member, follow=True)
+        self.channel.send_sound.assert_awaited_once_with(self.sound)
 
     async def test_missing_permission_unavailable_sound_and_deafened_bot_are_reported(self):
         self.sound.available = False

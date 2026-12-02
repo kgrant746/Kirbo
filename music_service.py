@@ -229,17 +229,19 @@ class MusicController:
         for event in tuple(self.listeners):
             event.set()
 
-    async def connect(self, member):
+    async def connect(self, member, *, follow=False):
         async with self.connect_lock:
             guild = self.guild
             vc = guild.voice_client
             voice = getattr(member, 'voice', None)
             channel = voice.channel if voice else None
+            if follow and (not isinstance(channel, discord.VoiceChannel) or channel == guild.afk_channel):
+                raise ValueError('The target member has left voice or entered an unavailable channel.')
             if not vc:
                 channel = channel or self.fallback_voice_channel(guild)
                 vc = await channel.connect()
             elif channel and vc.channel.id != channel.id:
-                if vc.is_playing() or vc.is_paused() or self.loading:
+                if not follow and (vc.is_playing() or vc.is_paused() or self.loading):
                     raise ValueError("Join Kirbo’s current voice channel to control playback.")
                 await vc.move_to(channel)
             self.stopping = False
@@ -344,9 +346,10 @@ class MusicController:
     async def advance(self):
         try:
             while self.queue and not self.stopping:
-                vc = self.guild.voice_client if self.guild else None
-                if not vc or not vc.is_connected():
-                    return
+                async with self.connect_lock:
+                    vc = self.guild.voice_client if self.guild else None
+                    if not vc or not vc.is_connected():
+                        return
                 row = self.queue.pop(0)
                 generation = self.generation
                 self.current, self.loading = row, True
@@ -375,8 +378,9 @@ class MusicController:
                     row['thumbnail'] = row.get('thumbnail') or info.get('thumbnail')
                     if row['title'] == row['query']:
                         row['title'] = info.get('title') or row['title']
-                    if generation != self.generation or not vc.is_connected():
-                        continue
+                    async with self.connect_lock:
+                        if generation != self.generation or not vc.is_connected():
+                            continue
                     source = PlaybackSource(discord.FFmpegOpusAudio(filename, options=NORMALIZE_AUDIO,
                                             executable=self.config.FFMPEG_PATH, stderr=stderr))
                     self.source = source
@@ -394,8 +398,10 @@ class MusicController:
                         try:
                             await asyncio.wait_for(asyncio.shield(done), timeout=1)
                         except asyncio.TimeoutError:
-                            if not vc.is_connected() or not (vc.is_playing() or vc.is_paused()):
-                                break
+                            # Moving channels temporarily makes Discord report disconnected.
+                            async with self.connect_lock:
+                                if not vc.is_connected() or not (vc.is_playing() or vc.is_paused()):
+                                    break
                     if done.done() and done.result():
                         raise done.result()
                 except Exception:

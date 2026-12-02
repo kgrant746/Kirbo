@@ -1,4 +1,4 @@
-"""Play a configured server sound when a specific member joins voice."""
+"""Follow a specific member between voice channels and play a server sound."""
 import asyncio
 import logging
 
@@ -13,7 +13,7 @@ def setup(bot, music, config):
         sound_id = config.JOIN_SOUNDBOARD_SOUND_ID
         channel = after.channel
         if (not user_id or not sound_id or member.bot or member.id != user_id
-                or member.guild.id != config.GUILD_ID or before.channel is not None
+                or member.guild.id != config.GUILD_ID or before.channel == channel
                 or not isinstance(channel, discord.VoiceChannel) or channel == member.guild.afk_channel):
             return
 
@@ -29,7 +29,7 @@ def setup(bot, music, config):
             permissions = channel.permissions_for(member.guild.me)
             if not (permissions.view_channel and permissions.connect and permissions.speak and permissions.use_soundboard):
                 raise ValueError('Kirbo needs View Channel, Connect, Speak, and Use Soundboard permissions in the joined channel.')
-            await music.connect(member)
+            await music.connect(member, follow=True)
             async with music.connect_lock:
                 voice = member.guild.voice_client
                 if (not voice or not voice.is_connected() or voice.channel != channel
