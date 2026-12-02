@@ -14,6 +14,10 @@ COD_VOICE_CHANNEL_ID = os.getenv("COD_VOICE_CHANNEL_ID")
 
 DISCONNECT_TIMEOUT = 1800
 
+# Set both IDs in .env to enable the automatic voice-join sound.
+JOIN_SOUNDBOARD_USER_ID = int(os.getenv("JOIN_SOUNDBOARD_USER_ID") or 0)
+JOIN_SOUNDBOARD_SOUND_ID = int(os.getenv("JOIN_SOUNDBOARD_SOUND_ID") or 0)
+
 if not TOKEN or GUILD_ID == 0 or not FFMPEG_PATH:
     raise RuntimeError("Missing env vars in .env ─ see .env.example")
 

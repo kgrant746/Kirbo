@@ -10,6 +10,11 @@
   let fixture = structuredClone(initial), events, rejectReorder = false, finishPlaylistSearch, finishQueueSearch;
   const response = (data, status = 200) => new Response(JSON.stringify(data), {status, headers:{"Content-Type":"application/json"}});
   const signedOutPreview = new URLSearchParams(location.search).has("signed-out");
+  if (new URLSearchParams(location.search).has("spotify-preview")) {
+    initial.spotify_playlists = { mix: { id: "2up3OPMp9Tb4dAKM2erWXQ", ready: true, skipped: 1 } };
+    initial.spotify_connected = true;
+    fixture = structuredClone(initial);
+  }
   if (signedOutPreview) {
     window.fetch = async (path) => {
       if (path === "/api/me") return response({error:"Sign in with Discord to continue."}, 401);

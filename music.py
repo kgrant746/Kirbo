@@ -5,6 +5,7 @@ from discord import app_commands
 import config
 import private
 from music_service import MusicController
+from discord_profile import WEBSITE_URL
 
 
 def setup_music(bot):
@@ -40,6 +41,14 @@ def setup_music(bot):
     @app_commands.describe(song_query='Song name, YouTube link, or Spotify track link')
     async def playnext(interaction: discord.Interaction, song_query: str):
         await add_song(interaction, song_query, True)
+
+    @bot.tree.command(name='website', description='Open the Kirbo music website.', guilds=guilds)
+    async def website(interaction: discord.Interaction):
+        if not await allowed(interaction):
+            return
+        view = discord.ui.View()
+        view.add_item(discord.ui.Button(label='Open kirbo.bot', url=WEBSITE_URL))
+        await interaction.response.send_message(WEBSITE_URL, view=view, ephemeral=True, suppress_embeds=True)
 
     def register_control(action, description):
         @bot.tree.command(name=action, description=description, guilds=guilds)

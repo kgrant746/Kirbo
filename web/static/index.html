@@ -152,6 +152,7 @@
                   <h2>Saved playlists</h2>
                 </div>
                 <div class="toolbar">
+                  <button class="button subtle" id="subscribe-playlist" hidden>Subscribe on Spotify</button>
                   <button class="button subtle" id="import-playlist">
                     Import from Spotify</button
                   ><button class="button primary" id="new-playlist">
@@ -290,6 +291,17 @@
     </div>
     <div id="toasts" aria-live="polite"></div>
     <div id="context-menu" role="menu" hidden></div>
+    <dialog id="spotify-subscriptions" aria-labelledby="spotify-title">
+      <form class="modal-heading" method="dialog">
+        <h2 id="spotify-title">Subscribe on Spotify</h2>
+        <button class="icon-button" aria-label="Close subscriptions">×</button>
+      </form>
+      <p class="muted">Open a playlist in Spotify and save it to Your Library to receive updates.</p>
+      <button class="button subtle" id="connect-spotify" hidden>Connect publishing account</button>
+      <button class="button subtle" id="disconnect-spotify" hidden>Disconnect publishing account</button>
+      <div id="spotify-playlist-list" class="song-photo-list"></div>
+      <p class="muted" id="spotify-subscription-status" role="status"></p>
+    </dialog>
     <dialog id="photo-picker" aria-labelledby="photo-picker-title">
       <form class="modal-heading" method="dialog">
         <h2 id="photo-picker-title">Choose playlist photo</h2>

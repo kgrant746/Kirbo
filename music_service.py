@@ -157,6 +157,9 @@ class Store:
                 row['id'] = uuid.uuid4().hex
             ids.add(row['id'])
             row['artist'] = str(item.get('artist', ''))[:200]
+            spotify_id = item.get('spotify_id')
+            if isinstance(spotify_id, str) and re.fullmatch(r'[A-Za-z0-9]{22}', spotify_id):
+                row['spotify_id'] = spotify_id
             clean.append(row)
         self.db.execute("INSERT OR REPLACE INTO playlists(id,name,tracks,revision,cover) VALUES(?,?,?,?,?)",
                         (ident, name, json.dumps(clean), (old['revision'] + 1) if old else 1, old['cover'] if old else None))
@@ -297,7 +300,10 @@ class MusicController:
                     raise ValueError('Spotify did not return a song name and artist. Try searching by song name and artist.')
                 target = f"ytsearch1:{title} {' '.join(artists)} lyrics"
                 title_override = f"{', '.join(artists)} - {title}"
-            return await asyncio.to_thread(extract, target, title_override)
+            row = await asyncio.to_thread(extract, target, title_override)
+            if spotify_id:
+                row['spotify_id'] = spotify_id
+            return row
 
     async def enrich_playlists(self):
         # Old text playlists have queries only; publish each result without blocking the UI.
@@ -477,13 +483,15 @@ class MusicController:
             page = self.spotify.playlist_items(parsed.path.strip('/').split('/')[-1], additional_types=['track'])
             while page and len(rows) < 1000:
                 for item in page.get('items', []):
-                    song = item.get('track') or {}
+                    song = item.get('item') or item.get('track') or {}
                     if not song.get('name') or song.get('is_local'):
                         continue
                     artist = ', '.join(a['name'] for a in song.get('artists', []))
                     images = (song.get('album') or {}).get('images') or []
                     row = track(f"{song['name']} {artist}", song['name'], (song.get('duration_ms') or 0) / 1000, images[-1]['url'] if images else None)
                     row['artist'] = artist
+                    if song.get('id'):
+                        row['spotify_id'] = song['id']
                     rows.append(row)
                 page = self.spotify.next(page) if page.get('next') and len(rows) < 1000 else None
             return rows[:1000]

@@ -17,9 +17,11 @@ from urllib.parse import urlencode, urlsplit
 import aiohttp
 import discord
 from aiohttp import web
+from aiohttp.web_log import AccessLogger
 from PIL import Image, UnidentifiedImageError
 import private
 from music_service import spotify_track_id
+from spotify_mirror import SpotifyError, SpotifyMirror
 
 STATIC = Path(__file__).parent / 'static'
 API = 'https://discord.com/api/v10'
@@ -87,6 +89,13 @@ def track_artwork(url):
     raise ValueError('That song has no artwork to use.')
 
 
+class WebsiteAccessLogger(AccessLogger):
+    def log(self, request, response, elapsed):
+        if request is not None and request.path in {'/auth/callback', '/api/spotify/callback'}:
+            return
+        super().log(request, response, elapsed)
+
+
 class Website:
     def __init__(self, controller):
         self.music = controller
@@ -111,6 +120,11 @@ class Website:
         self.creator_avatar_expires = 0
         self.creator_avatar_lock = asyncio.Lock()
         self.artwork_tasks = set()
+        self.spotify_mirror = (
+            SpotifyMirror(controller, self.origin + '/api/spotify/callback')
+            if os.getenv('WEB_SPOTIFY_MIRROR', '').lower() == 'true' else None
+        )
+        self.spotify_state = None
         self.app = web.Application(middlewares=[self.guard], client_max_size=MAX_COVER_BYTES,
                                    handler_args={'auto_decompress': False})
         self.app.add_routes([
@@ -119,6 +133,9 @@ class Website:
             web.get('/auth/callback', self.callback), web.get('/api/me', self.me),
             web.get('/api/state', self.state), web.get('/api/events', self.events),
             web.post('/api/logout', self.logout), web.post('/api/action', self.action),
+            web.post('/api/spotify/connect', self.spotify_connect),
+            web.post('/api/spotify/disconnect', self.spotify_disconnect),
+            web.get('/api/spotify/callback', self.spotify_callback),
             web.get('/api/playlists/{ident:[a-f0-9]{32}}/cover', self.get_cover),
             web.post('/api/playlists/{ident:[a-f0-9]{32}}/cover', self.upload_cover),
         ])
@@ -130,6 +147,9 @@ class Website:
 
     async def open(self, app):
         self.http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20))
+        if self.spotify_mirror:
+            self.spotify_mirror.http = self.http
+            self.spotify_mirror.task = asyncio.create_task(self.spotify_mirror.run())
         self.refresh_artwork()
 
     def refresh_artwork(self):
@@ -138,6 +158,9 @@ class Website:
         task.add_done_callback(self.artwork_tasks.discard)
 
     async def close(self, app):
+        if self.spotify_mirror and self.spotify_mirror.task:
+            self.spotify_mirror.task.cancel()
+            await asyncio.gather(self.spotify_mirror.task, return_exceptions=True)
         for task in tuple(self.artwork_tasks):
             task.cancel()
         if self.artwork_tasks:
@@ -179,7 +202,7 @@ class Website:
         if UPLOADED_COVER.fullmatch(latest['cover'] or ''):
             remove_cover(covers / latest['cover'])
         self.music.changed(request['session']['user']['username'], f"changed the photo for {latest['name']}")
-        return web.json_response(self.music.snapshot())
+        return web.json_response(self.snapshot())
 
     async def shutdown(self, app):
         for task in tuple(self.streams):
@@ -402,12 +425,53 @@ class Website:
                     self.creator_avatar_expires = time.monotonic() + 3600
             return self.creator_avatar_url
 
+    def spotify_admin(self, request):
+        if not self.spotify_mirror or str(request['session']['user']['id']) != str(CREATOR_ID):
+            raise web.HTTPForbidden(reason='Only Kirbo’s owner can publish Spotify playlists.')
+        return self.spotify_mirror
+
+    async def spotify_connect(self, request):
+        mirror = self.spotify_admin(request)
+        nonce = secrets.token_urlsafe(32)
+        self.spotify_state = (nonce, digest(request.cookies[COOKIE]), time.monotonic() + 600)
+        return web.json_response({'url': mirror.authorization_url(nonce)})
+
+    async def spotify_disconnect(self, request):
+        mirror = self.spotify_admin(request)
+        self.spotify_state = None
+        await mirror.disconnect()
+        self.music.changed()
+        return web.json_response(self.snapshot())
+
+    async def spotify_callback(self, request):
+        mirror = self.spotify_admin(request)
+        pending = self.spotify_state
+        if not pending or pending[1] != digest(request.cookies[COOKIE]) or pending[2] < time.monotonic() or not secrets.compare_digest(
+            pending[0], request.query.get('state', ''),
+        ):
+            raise web.HTTPForbidden(reason='Spotify connection expired. Start again from the Playlists tab.')
+        self.spotify_state = None
+        code = request.query.get('code')
+        result = 'cancelled'
+        if code:
+            try:
+                await mirror.connect(code)
+            except ValueError:
+                result = 'account'
+            except (SpotifyError, aiohttp.ClientError, asyncio.TimeoutError, KeyError):
+                result = 'failed'
+            else:
+                self.music.changed()
+                result = 'connected'
+        return web.HTTPFound('/?spotify=' + result + '#playlists')
+
     async def me(self, request):
         session = request['session']
         user = session['user']
         avatar = f"https://cdn.discordapp.com/avatars/{user['id']}/{user['avatar']}.png?size=64" if user.get('avatar') else f"https://cdn.discordapp.com/embed/avatars/{(int(user['id']) >> 22) % 6}.png"
         return web.json_response(dict(id=user['id'], username=user['username'], avatar=avatar,
-                                      creator_avatar=await self.creator_avatar(), csrf=session['csrf']))
+                                      creator_avatar=await self.creator_avatar(), csrf=session['csrf'],
+                                      spotify_admin=bool(self.spotify_mirror and str(user['id']) == str(CREATOR_ID))))
 
     async def logout(self, request):
         self.db.execute('DELETE FROM sessions WHERE id=?', (digest(request.cookies.get(COOKIE, '')),))
@@ -416,8 +480,15 @@ class Website:
         response.del_cookie(COOKIE)
         return response
 
+    def snapshot(self):
+        state = self.music.snapshot()
+        if self.spotify_mirror:
+            state['spotify_playlists'] = self.spotify_mirror.public_state()
+            state['spotify_connected'] = bool(self.spotify_mirror.owner().get('refresh'))
+        return state
+
     async def state(self, request):
-        return web.json_response(self.music.snapshot())
+        return web.json_response(self.snapshot())
 
     async def events(self, request):
         task = asyncio.current_task()
@@ -438,7 +509,7 @@ class Website:
                 except (web.HTTPUnauthorized, web.HTTPForbidden):
                     await response.write(b'event: signed-out\ndata: {}\n\n')
                     break
-                await response.write(('data: ' + json.dumps(self.music.snapshot()) + '\n\n').encode())
+                await response.write(('data: ' + json.dumps(self.snapshot()) + '\n\n').encode())
                 try:
                     await asyncio.wait_for(event.wait(), timeout=20)
                 except asyncio.TimeoutError:
@@ -453,7 +524,7 @@ class Website:
     async def action(self, request):
         ident = request['session']['user']['id']
         data = await request.json()
-        expensive = data.get('action') in {'add', 'import_spotify', 'queue_playlist', 'playlist_song'}
+        expensive = data.get('action') in {'add', 'import_spotify', 'queue_playlist', 'playlist_song', 'publish_spotify'}
         if expensive and ident in self.inflight:
             raise web.HTTPTooManyRequests(reason='Your previous action is still running.')
         if expensive:
@@ -529,10 +600,16 @@ class Website:
             if data.get('revision') != playlist['revision']:
                 raise ValueError('Playlist changed. Refresh and try again.')
             self.db.execute('DELETE FROM playlists WHERE id=?', (playlist['id'],))
+            if self.spotify_mirror:
+                self.db.execute('DELETE FROM spotify_mirrors WHERE playlist_id=?', (playlist['id'],))
             self.db.commit()
             if UPLOADED_COVER.fullmatch(playlist['cover'] or ''):
                 remove_cover(music.store.covers / playlist['cover'])
             music.changed(actor, f"deleted playlist {playlist['name']}")
+        elif action == 'publish_spotify':
+            mirror = self.spotify_admin(request)
+            await mirror.publish(data['id'], data['revision'])
+            music.changed(actor, 'published a playlist to Spotify')
         elif action == 'import_spotify':
             rows = await music.spotify_rows(data['url'])
             if not rows:
@@ -554,7 +631,7 @@ class Website:
             music.changed(actor, 'queued a playlist')
         else:
             raise ValueError('Unknown action.')
-        return web.json_response(music.snapshot())
+        return web.json_response(self.snapshot())
 
 
 async def start(controller):
@@ -562,7 +639,7 @@ async def start(controller):
     if bind not in {'127.0.0.1', '::1', 'localhost'}:
         raise ValueError('WEB_BIND must be a loopback address. Publish Kirbo through Cloudflare Tunnel.')
     site = Website(controller)
-    runner = web.AppRunner(site.app)
+    runner = web.AppRunner(site.app, access_log_class=WebsiteAccessLogger)
     await runner.setup()
     await web.TCPSite(runner, bind, int(os.getenv('WEB_PORT', '8080'))).start()
     logging.getLogger(__name__).info('Kirbo website listening on %s:%s', bind, os.getenv('WEB_PORT', '8080'))

@@ -5,6 +5,7 @@ import logging
 import discord
 
 WEBSITE_URL = 'https://kirbo.bot'
+WEBSITE_HOST = 'kirbo.bot'
 PRESENCE_INTERVAL = 5
 log = logging.getLogger(__name__)
 
@@ -56,7 +57,11 @@ class DiscordProfile:
             key = self.activity_key()
             if key == self.last_activity and not self.force:
                 continue
-            activity = discord.Activity(type=discord.ActivityType.listening, name=key[0], state=key[1] or None) if key else None
+            if key:
+                status = f'{WEBSITE_HOST} • {key[1]}' if key[1] else WEBSITE_HOST
+                activity = discord.Activity(type=discord.ActivityType.listening, name=key[0], state=status[:128])
+            else:
+                activity = discord.Game(name=WEBSITE_HOST)
             try:
                 await self.bot.change_presence(activity=activity)
             except Exception as error:

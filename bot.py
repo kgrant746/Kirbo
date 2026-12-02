@@ -6,6 +6,7 @@ import command_handler
 from task_manager import holiday_check, run_holiday_check, nightly_update, set_channel_name
 import curseforge_check
 from discord_profile import DiscordProfile
+import join_soundboard
 
 # TO UPDATE DEPENDENCIES: pip install -r requirements.txt --upgrade
 
@@ -17,6 +18,7 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 
 command_handler.setup_all(bot)
 music.setup_music(bot)
+join_soundboard.setup(bot, bot.music, config)
 profile = DiscordProfile(bot, bot.music)
 
 

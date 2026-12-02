@@ -16,11 +16,25 @@ The startup code sets the application description to only `https://kirbo.bot`, r
 https://kirbo.bot
 ```
 
-The presence follows the same music player used by slash commands and the website. It clears while paused, loading or idle, and returns on resume. Rapid changes are combined to respect Discord's presence limits; music playback does not wait for presence updates. Discord only lets bots set basic activity fields, so this is a listening activity rather than Spotify’s full cover-art, progress and Listen Along card. See [Discord's activity restrictions](https://docs.discord.com/developers/events/gateway-events#activity-object).
+Discord shows `kirbo.bot` as Kirbo’s idle activity. During playback the listening activity shows the song, with the domain in its activity details. The profile description contains the clickable URL. In any server channel where Kirbo’s commands are available, `/website` opens a clickable button. Discord restricts which fields and links bots can use in presence. See [Discord's activity restrictions](https://docs.discord.com/developers/events/gateway-events#activity-object).
 
 No Cloudflare dashboard change is required for the fixes in this update. The existing HTTP-to-HTTPS redirect was verified on November 9, 2026. The application now sends HSTS itself on HTTPS deployments, including event streams; it covers this hostname without enabling subdomain coverage or preload. Keep HTTPS and the tunnel enabled. HSTS tells browsers to require HTTPS for six months after a response, so disabling HTTPS would prevent those browsers from connecting.
 
 The application disables incoming compressed request bodies, enforces patched Brotli and certifi versions, and rate-limits only **sign-in attempts**, not queue additions or reordering. Behind the local Cloudflare connector, login limiting uses Cloudflare's visitor address. The HTTP listener is restricted to loopback: if startup reports a `WEB_BIND` error, set `WEB_BIND=127.0.0.1` in the bot computer's `.env` and rerun the batch file. Keep the HTTP port closed to direct Internet access. These measures address the audited weaknesses; Cloudflare's edge protections remain important for large distributed traffic floods.
+
+## Optional Spotify playlist subscriptions
+
+Kirbo can publish selected playlists as public Spotify copies and keep the track list and order synced from Kirbo. Spotify’s [developer policy](https://developer.spotify.com/policy) restricts integrations with streams or content from other services. This feature sends playlist metadata and Spotify track IDs, and plays nothing on Spotify through Kirbo. Confirm your planned use with Spotify before enabling it.
+
+1. In the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard), open the app whose client ID and secret are already in Kirbo’s `.env`. Under settings, add `https://kirbo.bot/api/spotify/callback` to **Redirect URIs** and save.
+2. If you want a separate Spotify publishing account, add it under **Users and Access** when using Development Mode. That mode requires the app owner to have Premium and limits authorized accounts. Only the publishing account needs authorization. [Spotify quota modes](https://developer.spotify.com/documentation/web-api/concepts/quota-modes)
+3. On the bot computer, add `WEB_SPOTIFY_MIRROR=true` to `.env` and restart Kirbo.
+4. Sign in on kirbo.bot as CosmicCats. Open **Playlists → Subscribe on Spotify → Connect publishing account** and authorize the Spotify account that will own the copies. Then choose **Publish** next to a playlist and confirm publicly publishing it.
+5. Friends open **Playlists → Subscribe on Spotify → Open in Spotify** and save it to **Your Library**. They sign in normally in Spotify and do not need to authorize Kirbo.
+
+Kirbo is the source for synced copies. Edits in Spotify are not imported and can be replaced by a Kirbo update. Individual collaborator invitations are managed in the Spotify app. Spotify copies remain in the publishing account if the account is disconnected or the original playlist is deleted. Spotify links can be shared outside Discord.
+
+Spotify links added to Kirbo preserve their track IDs. Other songs are matched by title and artist, with a duration check when available. The website reports songs it could not match. If Spotify expires the authorization, return to **Connect publishing account** and sign in using the same Spotify account. To revoke access completely, disconnect in Kirbo and remove the app under [Spotify account apps](https://www.spotify.com/account/apps/).
 
 ## 1. Configure Discord sign-in
 

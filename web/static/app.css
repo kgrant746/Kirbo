@@ -1020,6 +1020,24 @@ dialog::backdrop {
   overflow-y: auto;
   padding: 5px;
 }
+#spotify-playlist-list {
+  margin-top: 12px;
+}
+#connect-spotify,
+#disconnect-spotify {
+  margin-top: 12px;
+}
+.spotify-playlist-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px;
+  border-radius: 7px;
+  background: var(--bg);
+  overflow-wrap: anywhere;
+}
 #photo-picker-back {
   margin-bottom: 12px;
 }

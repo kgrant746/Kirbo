@@ -281,6 +281,8 @@ function accept(next) {
   state = next;
   sampledAt = performance.now();
   render();
+  $("subscribe-playlist").hidden = !state.spotify_playlists;
+  if ($("spotify-subscriptions").open) renderSpotifySubscriptions();
 }
 const pauseIcon = '<svg class="pause-glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14M16 5v14"/></svg>';
 const playIcon = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 11 7-11 7z"/></svg>';
@@ -804,6 +806,65 @@ function editSong(row) {
 }
 $("close-editor").onclick = $("cancel-editor").onclick = () =>
   $("editor").close();
+function renderSpotifySubscriptions() {
+  const list = $("spotify-playlist-list");
+  const mirrors = state.spotify_playlists || {};
+  $("connect-spotify").hidden = !me.spotify_admin || state.spotify_connected;
+  $("disconnect-spotify").hidden = !me.spotify_admin || !state.spotify_connected;
+  const playlists = me.spotify_admin ? state.playlists : state.playlists.filter((playlist) => mirrors[playlist.id]);
+  syncHTML(list, playlists.map((playlist) => {
+    const mirror = mirrors[playlist.id];
+    let control = "";
+    if (mirror?.ready && /^[a-zA-Z0-9]{22}$/.test(mirror.id)) {
+      control = `<a class="button subtle" href="https://open.spotify.com/playlist/${mirror.id}" target="_blank" rel="noopener noreferrer">Open in Spotify ↗</a>`;
+    } else if (mirror && !mirror.failed) {
+      control = '<span class="muted">Waiting for first sync</span>';
+    } else if (!mirror && state.spotify_connected && playlist.tracks.length) {
+      control = '<button class="button subtle" type="button" data-publish>Publish</button>';
+    }
+    const note = mirror?.failed ? "Spotify copy could not be updated" : mirror?.skipped ? `${Number(mirror.skipped)} without a Spotify match` : "";
+    return `<div class="spotify-playlist-row" data-id="${esc(playlist.id)}"><div><b>${esc(playlist.name)}</b>${note ? `<div class="muted">${note}</div>` : ""}</div>${control}</div>`;
+  }).join("") || '<p class="muted">No playlists have been published yet.</p>');
+}
+$("subscribe-playlist").onclick = () => {
+  $("spotify-subscription-status").textContent = "";
+  renderSpotifySubscriptions();
+  $("spotify-subscriptions").showModal();
+};
+$("connect-spotify").onclick = async () => {
+  const status = $("spotify-subscription-status");
+  try {
+    location.assign((await request("/api/spotify/connect", {})).url);
+  } catch (error) {
+    status.textContent = error.message;
+  }
+};
+$("disconnect-spotify").onclick = async () => {
+  const status = $("spotify-subscription-status");
+  try {
+    accept(await request("/api/spotify/disconnect", {}));
+    status.textContent = "Publishing account disconnected. Existing Spotify playlists are still available.";
+  } catch (error) {
+    status.textContent = error.message;
+  }
+};
+$("spotify-playlist-list").onclick = (event) => {
+  const button = event.target.closest("[data-publish]");
+  if (!button) return;
+  const playlist = state.playlists.find((p) => p.id === button.closest("[data-id]").dataset.id);
+  const prompt = `“${playlist.name}” will be public on Spotify. Kirbo will keep its Spotify copy in sync with edits made here.`;
+  modal("Publish on Spotify?", [], async () => {
+    try {
+      await action({ action: "publish_spotify", id: playlist.id, revision: playlist.revision });
+    } catch (error) {
+      $("editor-fields").textContent = error.message;
+      throw error;
+    }
+    $("spotify-subscription-status").textContent = "Published. Kirbo is matching the songs on Spotify.";
+  }, "Publish publicly");
+  $("editor-fields").textContent = prompt;
+  $("cancel-editor").focus();
+};
 $("new-playlist").onclick = () =>
   modal(
     "New playlist",
@@ -970,6 +1031,25 @@ async function boot() {
         : "queue",
     );
     accept(await request("/api/state"));
+    const url = new URL(location.href);
+    const spotifyResult = url.searchParams.get("spotify");
+    if (spotifyResult) {
+      const messages = {
+        connected: "Spotify publishing account connected.",
+        cancelled: "Spotify connection was cancelled.",
+        account: "Reconnect with the Spotify account already used to publish playlists.",
+        failed: "Spotify connection failed. Check the app settings and try again.",
+      };
+      if (state.spotify_playlists && Object.hasOwn(messages, spotifyResult)) {
+        tab("playlists");
+        selected = null;
+        renderLibrary();
+        $("subscribe-playlist").click();
+        $("spotify-subscription-status").textContent = messages[spotifyResult];
+      }
+      url.searchParams.delete("spotify");
+      history.replaceState(null, "", url);
+    }
     stream = new EventSource("/api/events");
     stream.onopen = () => {
       $("connection").textContent = "Synced with Discord";

@@ -49,17 +49,17 @@ class ProfileTests(unittest.IsolatedAsyncioTestCase):
         with patch('discord_profile.PRESENCE_INTERVAL', 0.005):
             self.profile.start()
             await self.wait_for_updates(1)
-            self.assertIsNone(self.bot.change_presence.call_args.kwargs['activity'])
+            self.assertEqual(self.bot.change_presence.call_args.kwargs['activity'].name, 'kirbo.bot')
             self.music.current = {'title':'Current song', 'artist':'Artist', 'query':'song'}
             self.notify()
             await self.wait_for_updates(2)
             activity = self.bot.change_presence.call_args.kwargs['activity']
             self.assertEqual(activity.type, discord.ActivityType.listening)
-            self.assertEqual((activity.name,activity.state), ('Current song','Artist'))
+            self.assertEqual((activity.name,activity.state), ('Current song','kirbo.bot • Artist'))
             self.music.paused = True
             self.notify()
             await self.wait_for_updates(3)
-            self.assertIsNone(self.bot.change_presence.call_args.kwargs['activity'])
+            self.assertEqual(self.bot.change_presence.call_args.kwargs['activity'].name, 'kirbo.bot')
             self.music.paused = False
             self.notify()
             await self.wait_for_updates(4)
@@ -67,7 +67,7 @@ class ProfileTests(unittest.IsolatedAsyncioTestCase):
             self.music.current = None
             self.notify()
             await self.wait_for_updates(5)
-            self.assertIsNone(self.bot.change_presence.call_args.kwargs['activity'])
+            self.assertEqual(self.bot.change_presence.call_args.kwargs['activity'].name, 'kirbo.bot')
 
     async def test_fast_changes_are_coalesced_and_unrelated_events_do_not_spam_presence(self):
         with patch('discord_profile.PRESENCE_INTERVAL', 0.03):

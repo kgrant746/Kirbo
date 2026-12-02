@@ -21,6 +21,7 @@ from PIL import Image
 from spotipy.exceptions import SpotifyException
 
 from music_service import MusicController, PlaybackSource, NORMALIZE_AUDIO, Store, playlist_title, track, validate_query
+from spotify_mirror import SpotifyMirror, SpotifyError
 from web.app import (Website, cover_image, digest, MAX_COVER_BYTES, CREATOR_ID,
                      LOGIN_ATTEMPTS, LOGIN_WINDOW, MAX_PENDING_LOGINS, login_address, start)
 
@@ -166,6 +167,42 @@ class ControllerCase(unittest.IsolatedAsyncioTestCase):
 
 
 class ControllerTests(ControllerCase):
+    async def test_spotify_copy_preserves_exact_ids_order_and_skips_wrong_recordings(self):
+        mirror = SpotifyMirror(self.music, 'https://kirbo.bot/api/spotify/callback')
+        remote = 'r' * 22
+        exact = dict(track('spotify song'), spotify_id='a' * 22)
+        youtube = track('video', 'Guster - Satellite (Lyrics)', 230)
+        unknown = track('unknown', 'Unknown - Missing', 200)
+        playlist = self.store.save_playlist(None, 'Mix', [exact, youtube, unknown, exact])
+        mirror.save_mirror(playlist['id'], {'id': remote})
+        good_match = dict(name='Satellite', id='b' * 22, duration_ms=232000, artists=[{'name': 'Guster'}])
+        bad_match = dict(good_match, id='c' * 22, artists=[{'name': 'Cover Band'}])
+        async def api(method, path, **kwargs):
+            if path == '/search':
+                candidates = [bad_match, good_match] if 'Satellite' in kwargs['params']['q'] else []
+                return {'tracks': {'items': candidates}}
+        mirror.request = AsyncMock(side_effect=api)
+        await mirror.sync(playlist, mirror.mirrors()[playlist['id']])
+        path = f'/playlists/{remote}/items'
+        a, b = 'spotify:track:' + 'a' * 22, 'spotify:track:' + 'b' * 22
+        mirror.request.assert_any_await('PUT', path, body={'uris': [a, b, a]})
+        self.assertEqual(mirror.public_state()[playlist['id']]['skipped'], 1)
+        mirror.request.reset_mock()
+        self.assertFalse(await mirror.sync(playlist, mirror.mirrors()[playlist['id']]))
+        mirror.request.assert_not_awaited()
+        playlist = self.store.save_playlist(playlist['id'], 'Mix', list(reversed(playlist['tracks'][:2])), playlist['revision'])
+        await mirror.sync(playlist, mirror.mirrors()[playlist['id']])
+        mirror.request.assert_awaited_once_with('PUT', path, body={'uris': [b, a]})
+        self.assertEqual(mirror.public_state()[playlist['id']]['id'], remote)
+
+    async def test_expired_spotify_refresh_clears_credentials_and_keeps_account_identity(self):
+        mirror = SpotifyMirror(self.music, 'https://kirbo.bot/api/spotify/callback')
+        mirror.save_owner({'account': 'publisher', 'refresh': 'private', 'access': 'private', 'expires': 0})
+        mirror.token = AsyncMock(side_effect=SpotifyError('invalid_grant'))
+        with self.assertRaises(SpotifyError):
+            await mirror.access()
+        self.assertEqual(mirror.owner(), {'account': 'publisher'})
+
     async def test_add_without_voice_keeps_kirbos_connection(self):
         self.music.resolve = AsyncMock(return_value=track('song'))
         self.music.kick = Mock()
@@ -374,7 +411,7 @@ class ControllerTests(ControllerCase):
         bot = commands.Bot(command_prefix='!', intents=discord.Intents.default())
         self.assertIs(module.setup_music(bot), self.music)
         names = {command.name for command in bot.tree.get_commands(guild=discord.Object(id=42))}
-        self.assertEqual(names, {'play','playnext','pause','resume','stop','skip','queue','nowplaying','playlist'})
+        self.assertEqual(names, {'play','playnext','pause','resume','stop','skip','queue','nowplaying','playlist','website'})
         self.music.kick = Mock()
         self.music.spotify.track = Mock(return_value={'name': 'Satellite', 'artists': [{'name': 'Guster'}]})
         member = SimpleNamespace(id=12345, name='friend', voice=SimpleNamespace(channel=self.vc.channel))
@@ -445,6 +482,30 @@ class WebSecurityTests(ControllerCase):
                 self.assertEqual(response.headers['Cache-Control'], 'no-store')
                 self.assertEqual(await response.json(), {'playing': expected})
         self.site.membership.assert_not_awaited()
+
+    async def test_spotify_publish_and_oauth_are_owner_only_and_state_is_single_use(self):
+        mirror = self.site.spotify_mirror = SpotifyMirror(self.music, 'https://kirbo.bot/api/spotify/callback')
+        connect_path = '/api/spotify/connect'
+        mirror.connect = AsyncMock()
+        mirror.publish = AsyncMock()
+        payload = {'action': 'publish_spotify', 'id': 'playlist', 'revision': 1}
+        self.assertEqual((await self.client.post(connect_path, headers=self.headers)).status, 403)
+        self.assertEqual((await self.client.post('/api/action', headers=self.headers, json=payload)).status, 403)
+        mirror.publish.assert_not_awaited()
+        with patch('web.app.CREATOR_ID', 12345):
+            response = await self.client.post(connect_path, headers=self.headers)
+            self.assertEqual(response.status, 200)
+            self.assertIn('https://accounts.spotify.com/authorize?', (await response.json())['url'])
+            path = '/api/spotify/callback?code=test&state='
+            self.assertEqual((await self.client.get(path + 'wrong', headers=self.headers)).status, 403)
+            path += self.site.spotify_state[0]
+            response = await self.client.get(path, headers=self.headers, allow_redirects=False)
+            self.assertEqual(response.status, 302)
+            mirror.connect.assert_awaited_once_with('test')
+            self.assertEqual((await self.client.get(path, headers=self.headers)).status, 403)
+            response = await self.client.post('/api/action', headers=self.headers, json=payload)
+            self.assertEqual(response.status, 200)
+            mirror.publish.assert_awaited_once_with('playlist', 1)
 
     def photo(self):
         output = io.BytesIO()
