@@ -28,7 +28,7 @@ class WorkbenchControl:
         self.paused_source = None
         self.saved_volume = None
         self.changed_event = asyncio.Event()
-        self.fade_seconds = 0.8
+        self.fade_seconds = 3.0
         self.ws = None
 
     def authorize(self, request):
@@ -110,10 +110,11 @@ class WorkbenchControl:
                 vc.resume()
                 music.paused = False
                 self.paused_source = None
-            for step in range(1, 17):
-                await asyncio.sleep(self.fade_seconds / 16)
+            steps = max(1, round(self.fade_seconds / 0.05))
+            for step in range(1, steps + 1):
+                await asyncio.sleep(self.fade_seconds / steps)
                 check()
-                volume.volume = original * (step / 16 if cue == "menu" else 1 - step / 16)
+                volume.volume = original * (step / steps if cue == "menu" else 1 - step / steps)
             check()
             if cue == "deploying":
                 vc.pause()

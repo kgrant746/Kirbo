@@ -12,6 +12,8 @@ Kirbo remains on its existing computer. Workbench sends small authenticated raid
 
 ## Behavior
 
+Fade-in and fade-out each last three seconds, with volume updated every 50 ms. Deploy the matching Workbench update as well, so its acknowledgement timeout accommodates the longer fades. Existing URL/key settings do not need changing.
+
 Two positive deployment detections trigger a fade-out, pause, and immediate normal-volume restoration while paused. Returning to the recognized menu navigation resumes only a pause owned by this Workbench connection, beginning at zero and fading to the normal volume. Music already paused by a person is never resumed automatically. Your personal Discord volume settings are untouched.
 
 Any valid manual pause/resume/skip/stop command through Discord or the website cancels automation and switches Workbench's checkbox off, including redundant pause/resume requests. Adding songs to the queue does not cancel automation. Only one Workbench connection can control Kirbo at a time. A lost connection disables control; reconnect explicitly with the checkbox. Disabling or closing Workbench restores any in-progress fade and leaves playback where it is, without an extra resume.

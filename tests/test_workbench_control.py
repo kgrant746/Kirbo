@@ -4,6 +4,7 @@ import asyncio
 import os
 import tempfile
 import unittest
+from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -14,7 +15,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from music_service import MusicController, PlaybackSource, Store, track
 from web.app import Website
-from workbench_control import ControlLost
+from workbench_control import ControlLost, WorkbenchControl
 
 KEY = "test-only-control-key-" + "a" * 32
 
@@ -125,6 +126,31 @@ class WorkbenchTests(unittest.IsolatedAsyncioTestCase):
         await self.control.transition("menu")
         self.assertEqual(self.vc.commands, ["pause"])
         self.assertIsNone(self.control.paused_source)
+
+    async def test_default_fades_are_gradual_in_both_directions(self):
+        control = self.music.workbench = WorkbenchControl(self.music)
+        control.active, control.owner = True, object()
+        delays, levels = [], []
+        original_sleep = asyncio.sleep
+
+        async def sample(delay):
+            delays.append(delay)
+            levels.append(self.volume.volume)
+            await original_sleep(0)
+
+        with patch('workbench_control.asyncio.sleep', sample):
+            for cue in ('deploying', 'menu'):
+                delays.clear()
+                levels.clear()
+                await control.transition(cue)
+                self.assertAlmostEqual(sum(delays), 3.0)
+                self.assertLessEqual(max(delays), 0.05)
+                self.assertLessEqual(
+                    max(abs(b - a) for a, b in pairwise(levels)), 0.37 * 0.05
+                )
+                self.assertEqual(levels, sorted(levels, reverse=cue == 'deploying'))
+                self.assertEqual(self.volume.volume, 0.37)
+        self.assertEqual(self.vc.commands, ['pause', 'resume'])
 
     async def test_manual_discord_or_website_action_cancels_fade_and_ownership(self):
         self.control.fade_seconds = 0.2
