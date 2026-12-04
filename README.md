@@ -4,6 +4,8 @@ Kirbo is a custom-built Discord music bot developed in Python
 
 ## Website controller
 
+Optional automatic raid fades/pause/resume for everyone listening can be controlled by Tarkov Workbench. See [WORKBENCH_SETUP.md](WORKBENCH_SETUP.md) for the private key and deployment steps.
+
 Run `start_bot.bat` on the bot computer to start Discord and the website together.
 Follow [WEBSITE_SETUP.md](WEBSITE_SETUP.md) to configure Discord sign-in and
 connect `https://bigboicucks.org` through an HTTPS tunnel. All website access

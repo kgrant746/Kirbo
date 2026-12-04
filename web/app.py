@@ -132,6 +132,7 @@ class Website:
             web.get('/login/playback', self.login_playback),
             web.get('/auth/callback', self.callback), web.get('/api/me', self.me),
             web.get('/api/state', self.state), web.get('/api/events', self.events),
+            web.get('/api/workbench', self.music.workbench.socket),
             web.post('/api/logout', self.logout), web.post('/api/action', self.action),
             web.post('/api/spotify/connect', self.spotify_connect),
             web.post('/api/spotify/disconnect', self.spotify_disconnect),
@@ -205,6 +206,7 @@ class Website:
         return web.json_response(self.snapshot())
 
     async def shutdown(self, app):
+        await self.music.workbench.close()
         for task in tuple(self.streams):
             task.cancel()
         if self.streams:
@@ -216,12 +218,15 @@ class Website:
             if request.headers.get('Content-Encoding', 'identity').lower() != 'identity':
                 raise web.HTTPUnsupportedMediaType(reason='Compressed request bodies are not supported.')
             if request.path.startswith('/api/'):
-                if request.method != 'GET' and request.headers.get('Origin') != self.origin:
+                if request.path == '/api/workbench':
+                    self.music.workbench.authorize(request)
+                elif request.method != 'GET' and request.headers.get('Origin') != self.origin:
                     raise web.HTTPForbidden(reason='Invalid request origin')
-                session = await self.session(request)
-                request['session'] = session
-                if request.method != 'GET' and not secrets.compare_digest(request.headers.get('X-CSRF-Token', ''), session['csrf']):
-                    raise web.HTTPForbidden(reason='Invalid request token')
+                if request.path != '/api/workbench':
+                    session = await self.session(request)
+                    request['session'] = session
+                    if request.method != 'GET' and not secrets.compare_digest(request.headers.get('X-CSRF-Token', ''), session['csrf']):
+                        raise web.HTTPForbidden(reason='Invalid request token')
             response = await handler(request)
         except web.HTTPException as error:
             response = web.json_response({'error': error.reason}, status=error.status) if request.path.startswith('/api/') else web.Response(

@@ -19,6 +19,7 @@ import spotipy
 import yt_dlp
 from requests.exceptions import RequestException
 from spotipy.exceptions import SpotifyBaseException
+from workbench_control import WorkbenchControl
 
 ROOT = Path(__file__).parent
 log = logging.getLogger(__name__)
@@ -48,7 +49,7 @@ class PlaybackSource(discord.AudioSource):
 
     @property
     def _current_error(self):
-        return getattr(self.source, '_current_error', None)
+        return getattr(getattr(self.source, 'original', self.source), '_current_error', None)
 
     def cleanup(self):
         with self.lock:
@@ -204,6 +205,7 @@ class MusicController:
         self.source = None
         self.instance = uuid.uuid4().hex
         self.connect_lock = asyncio.Lock()
+        self.workbench = WorkbenchControl(self)
         self.spotify = spotipy.Spotify(auth_manager=spotipy.SpotifyClientCredentials(
             client_id=config.SPOTIFY_CLIENT_ID, client_secret=config.SPOTIFY_CLIENT_SECRET,
             requests_timeout=20), requests_timeout=20)
@@ -221,6 +223,7 @@ class MusicController:
                     playlists=self.store.playlists(), logs=self.store.logs())
 
     def changed(self, actor=None, message=None, *, queue=False):
+        self.workbench.changed()
         if actor and message:
             self.store.activity(str(actor), message)
         self.revision += 1
@@ -381,8 +384,14 @@ class MusicController:
                     async with self.connect_lock:
                         if generation != self.generation or not vc.is_connected():
                             continue
-                    source = PlaybackSource(discord.FFmpegOpusAudio(filename, options=NORMALIZE_AUDIO,
-                                            executable=self.config.FFMPEG_PATH, stderr=stderr))
+                    if self.workbench.key:
+                        # One encoder remains: Discord encodes the normalized, fadeable PCM stream.
+                        stream = discord.FFmpegPCMAudio(filename, options=NORMALIZE_AUDIO,
+                                                       executable=self.config.FFMPEG_PATH, stderr=stderr)
+                        source = PlaybackSource(discord.PCMVolumeTransformer(stream))
+                    else:
+                        source = PlaybackSource(discord.FFmpegOpusAudio(filename, options=NORMALIZE_AUDIO,
+                                                executable=self.config.FFMPEG_PATH, stderr=stderr))
                     self.source = source
                     done = asyncio.get_running_loop().create_future()
                     loop = asyncio.get_running_loop()
@@ -391,7 +400,7 @@ class MusicController:
                             if not done.done():
                                 done.set_result(error)
                         loop.call_soon_threadsafe(finish)
-                    vc.play(source, after=after)
+                    vc.play(source, after=after, **({'bitrate': 96} if self.workbench.key else {}))
                     self.loading = False
                     self.changed('Kirbo', f"started playing {row['title']}")
                     while not done.done():
@@ -438,6 +447,8 @@ class MusicController:
         vc = self.guild.voice_client if self.guild else None
         if member and vc and (not member.voice or not member.voice.channel or member.voice.channel.id != vc.channel.id):
             raise ValueError("Join Kirbo’s voice channel to control playback.")
+        if action in {'pause', 'resume', 'stop', 'skip'}:
+            self.workbench.manual_override()
         if action == 'stop':
             self.stopping = True
             self.batch_epoch += 1
