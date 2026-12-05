@@ -1,15 +1,17 @@
 import asyncio
 import array
 import math
+import io
 import threading
 import time
 import unittest
+import wave
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import discord
 
-from voice_commands import SpeechWorker, VoiceCommands, WAKE, parse_command
+from voice_commands import SAMPLE_SECONDS, SpeechWorker, VoiceCommands, WAKE, parse_command
 
 
 class ParserTests(unittest.TestCase):
@@ -109,6 +111,18 @@ class ParserTests(unittest.TestCase):
             worker.stopped.set()
             worker.join(timeout=5)
         self.assertFalse(worker.is_alive())
+
+    def test_repetitive_hallucination_is_not_dispatched_as_a_command(self):
+        emitted, model = Mock(), Mock()
+        model.transcribe.return_value = ([SimpleNamespace(text='Hey Kirbo pause ' + 'pause ' * 35,
+            no_speech_prob=0.01, avg_logprob=-0.1, compression_ratio=7)], SimpleNamespace(duration_after_vad=1))
+        worker = SpeechWorker(model, emitted)
+        worker.transcribe(dict(pcm=b'\1\0' * 16000, user=1, channel=4, token='wake', last=1), True)
+        self.assertEqual(emitted.call_args.args[2], '')
+        self.assertTrue(emitted.call_args.args[6]['rejected'])
+        options = model.transcribe.call_args.kwargs
+        self.assertNotIn('pause', options.get('initial_prompt', ''))
+        self.assertEqual(options['no_repeat_ngram_size'], 3)
 
     def test_slow_recognition_does_not_cut_off_another_speakers_audio(self):
         decoding, release = threading.Event(), threading.Event()
@@ -276,15 +290,16 @@ class VoiceCommandTests(unittest.IsolatedAsyncioTestCase):
         self.service.check_audio(1, 4, 500)
         self.say(2, 'a private conversation', token='someone-else')
         self.say(1, 'Hey Carbo')
-        report = await result
+        report, files = await result
         self.assertIn('Wake phrase recognized', report)
         self.assertIn('Hey Carbo', report)
         self.assertIn('sent to Discord', report)
         self.assertNotIn('private conversation', report)
         self.assertNotIn(1, self.service.checks)
+        self.assertEqual(files, [])
 
     async def test_private_voice_check_explains_no_audio_without_recording(self):
-        report = await self.service.check_voice(self.members[1], timeout=0.01)
+        report, files = await self.service.check_voice(self.members[1], timeout=0.01)
         self.assertIn('No decoded microphone audio', report)
         self.assertFalse(self.service.checks)
 
@@ -297,13 +312,63 @@ class VoiceCommandTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0)
             self.service.check_audio(1, 4, 500)
             self.service.transcript(1, 4, text, True, 'test', time.monotonic(), dict(speech=speech))
-            self.assertIn(expected, await result)
+            report, files = await result
+            self.assertIn(expected, report)
 
     async def test_private_voice_check_explains_deafened_bot(self):
         self.guild.me = SimpleNamespace(voice=SimpleNamespace(deaf=True, self_deaf=False))
-        report = await self.service.check_voice(self.members[1], timeout=0.01)
+        report, files = await self.service.check_voice(self.members[1], timeout=0.01)
         self.assertIn('Kirbo is deafened', report)
         self.assertFalse(self.service.checks)
+
+    async def test_opt_in_audio_sample_is_private_bounded_and_keeps_packet_timing(self):
+        result = asyncio.create_task(self.service.check_voice(self.members[1], timeout=0.03, sample=True))
+        await asyncio.sleep(0)
+        first, second = b'\1\0' * 1920, b'\2\0' * 1920
+        self.service.check_audio(2, 4, 200, b'\3\0' * 1920, 1000)
+        self.service.check_audio(1, 5, 200, b'\4\0' * 1920, 1000)
+        self.service.check_audio(1, 4, 200, first, 0xfffffc40)
+        self.service.check_audio(1, 4, 200, second, 960)
+        # Huge timestamp jumps must not allocate an unbounded buffer.
+        self.service.check_audio(1, 4, 200, b'\5\0' * 1920, 48000 * 1000)
+        self.say(1, 'Hey Kirbo stop')
+        self.music.control.assert_not_awaited()
+        report, files = await result
+        try:
+            self.assertEqual(len(files), 2)
+            with wave.open(files[0].fp, 'rb') as wav:
+                self.assertEqual((wav.getframerate(), wav.getnchannels()), (48000, 2))
+                self.assertEqual(wav.readframes(wav.getnframes()), first + b'\0' * 3840 + second)
+                self.assertLessEqual(wav.getnframes(), SAMPLE_SECONDS * 48000)
+            with wave.open(files[1].fp, 'rb') as wav:
+                self.assertEqual((wav.getframerate(), wav.getnchannels()), (16000, 1))
+            self.assertIn('opt-in test audio', report)
+            self.assertFalse(self.service.checks)
+            self.channel.send_sound.assert_not_awaited()
+        finally:
+            for file in files:
+                file.close()
+
+    async def test_normal_voice_check_never_records_audio(self):
+        result = asyncio.create_task(self.service.check_voice(self.members[1], timeout=0.01))
+        await asyncio.sleep(0)
+        self.service.check_audio(1, 4, 100, b'\1\0' * 1920, 1000)
+        self.assertIsNone(self.service.checks[1]['audio'])
+        report, files = await result
+        self.assertEqual(files, [])
+
+    async def test_corrupt_packets_are_not_reported_as_verified_speech(self):
+        def stats():
+            return dict(fail=0, undecodable=0 if not self.service.checks else 25)
+        with patch('voice_recv_dave.summary', side_effect=stats):
+            result = asyncio.create_task(self.service.check_voice(self.members[1], timeout=0.01))
+            await asyncio.sleep(0)
+            self.service.check_audio(1, 4, 100)
+            # The final summary is taken after the temporary check entry is removed.
+            with patch('voice_recv_dave.summary', return_value=dict(fail=0, undecodable=25)):
+                report, files = await result
+        self.assertIn('corrupt packets', report)
+        self.assertIn('25 Opus', report)
 
 
 if __name__ == '__main__':

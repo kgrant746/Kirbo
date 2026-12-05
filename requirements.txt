@@ -1,6 +1,8 @@
-discord.py[voice]>=2.7.1,<2.8
+# davey 0.2 requires the matching key-transition implementation (discord.py PR #10548).
+# shortcut: pin the reviewed fix until a stable discord.py release includes PR #10548.
+discord.py[voice] @ https://github.com/Rapptz/discord.py/archive/283cafbd45f967fad61fbd14580dca1302122f34.zip
 discord-ext-voice-recv==0.5.2a179
-davey>=0.2.0,<0.3
+davey==0.2.0
 # Receive-side DAVE support is not released upstream yet; keep the reviewed revision fixed.
 voice-recv-dave @ https://github.com/omarthailand2231/voice-recv-dave/archive/bd6e5e956d0ce626e6f7da234890891cba3e9b87.zip
 faster-whisper>=1.2.1,<2

@@ -5,6 +5,7 @@ import asyncio
 import audioop
 from collections import OrderedDict, deque
 import logging
+import io
 import os
 from pathlib import Path
 import queue
@@ -12,6 +13,7 @@ import re
 import threading
 import time
 import uuid
+import wave
 
 import discord
 from discord import app_commands
@@ -23,7 +25,28 @@ WAKE = re.compile(
 WINDOW = 10
 MIN_VOICE_LEVEL = 16
 SOUND_NAME = 'Kirbo Poyo'
-SPEECH_PROMPT = 'Kirbo music commands: Hey Kirbo. Play, play next, play playlist, skip, stop, pause, resume, shuffle, clear queue.'
+SPEECH_PROMPT = 'Kirbo.'
+SAMPLE_SECONDS = 8
+
+
+def sample_files(pcm):
+    """Build private diagnostic attachments in memory; never write recordings to disk."""
+    mono = audioop.tomono(pcm, 2, 0.5, 0.5)
+    converted, _ = audioop.ratecv(mono, 2, 1, 48000, 16000, None)
+    files = []
+    for name, data, channels, rate in (
+        ('kirbo-received.wav', pcm, 2, 48000),
+        ('kirbo-converted.wav', converted, 1, 16000),
+    ):
+        buffer = io.BytesIO()
+        with wave.open(buffer, 'wb') as wav:
+            wav.setnchannels(channels)
+            wav.setsampwidth(2)
+            wav.setframerate(rate)
+            wav.writeframes(data)
+        buffer.seek(0)
+        files.append(discord.File(buffer, filename=name))
+    return files
 
 
 def enabled():
@@ -96,13 +119,16 @@ class SpeechWorker(threading.Thread):
             samples, language='en', beam_size=1, best_of=1, temperature=0,
             condition_on_previous_text=False, vad_filter=True,
             vad_parameters=dict(threshold=0.3, min_silence_duration_ms=500, speech_pad_ms=300),
-            initial_prompt=SPEECH_PROMPT,
+            initial_prompt=SPEECH_PROMPT, no_repeat_ngram_size=3, max_new_tokens=96,
         )
+        segments = list(segments)
+        rejected = any(getattr(s, 'compression_ratio', 0) > 2.4 for s in segments)
         # Match Whisper's rule: reject only when BOTH speech and text confidence are low.
         text = ' '.join(s.text.strip() for s in segments
-                        if s.no_speech_prob <= 0.6 or s.avg_logprob >= -1.0)
+                        if (s.no_speech_prob <= 0.6 or s.avg_logprob >= -1.0)
+                        and getattr(s, 'compression_ratio', 0) <= 2.4)
         self.emit(speaker['user'], speaker['channel'], text, final, speaker['token'], speaker['last'],
-                  dict(duration=len(samples) / 16000, speech=getattr(info, 'duration_after_vad', 0), short=False))
+                  dict(duration=len(samples) / 16000, speech=getattr(info, 'duration_after_vad', 0), short=False, rejected=rejected))
 
     def finish(self, key):
         speaker = self.speakers.pop(key)
@@ -298,7 +324,7 @@ class VoiceCommands:
                     if user and not user.bot and user.id not in service.blacklist and data.pcm:
                         if user.id in service.checks:
                             service.loop.call_soon_threadsafe(service.check_audio, user.id, client.channel.id,
-                                                             audioop.rms(data.pcm, 2))
+                                                             audioop.rms(data.pcm, 2), data.pcm, data.packet.timestamp)
                         service.worker.push(user.id, client.channel.id, data.pcm)
 
                 def cleanup(self):
@@ -321,34 +347,54 @@ class VoiceCommands:
             return None
         return member
 
-    def check_audio(self, user_id, channel_id, level):
+    def check_audio(self, user_id, channel_id, level, pcm=b'', timestamp=None):
         check = self.checks.get(user_id)
         if check and check['channel'] == channel_id:
             check['packets'] += 1
             check['level'] = max(check['level'], level)
+            if check['audio'] is not None and pcm:
+                audio = check['audio']
+                if check['origin'] is None:
+                    check['origin'] = timestamp
+                offset = (((timestamp - check['origin']) & 0xffffffff) * 4
+                          if timestamp is not None else len(audio))
+                end = min(offset + len(pcm), SAMPLE_SECONDS * 48000 * 4)
+                if offset < end:
+                    audio.extend(b'\0' * max(0, end - len(audio)))
+                    audio[offset:end] = pcm[:end - offset]
 
-    async def check_voice(self, member, *, timeout=15):
+    async def check_voice(self, member, *, timeout=15, sample=False):
         if member.id in self.checks:
             raise ValueError('Your voice check is already running.')
         vc = self.music.guild.voice_client
         bot_voice = getattr(getattr(self.music.guild, 'me', None), 'voice', None)
         if bot_voice and (bot_voice.deaf or bot_voice.self_deaf):
-            return 'Kirbo is deafened. Right-click Kirbo in voice, turn off Server Deafen, then try again.'
+            return 'Kirbo is deafened. Right-click Kirbo in voice, turn off Server Deafen, then try again.', []
+        import voice_recv_dave
+        before = voice_recv_dave.summary()
         check = dict(channel=vc.channel.id, packets=0, level=0, heard=[], speech=0,
-                     cue=None, wake=False, ignored=False, done=asyncio.Event())
+                     cue=None, wake=False, ignored=False, done=asyncio.Event(), rejected=False,
+                     audio=bytearray() if sample else None, origin=None)
         self.checks[member.id] = check
         try:
             try:
-                await asyncio.wait_for(check['done'].wait(), timeout)
+                await asyncio.wait_for(check['done'].wait(), min(timeout, SAMPLE_SECONDS) if sample else timeout)
             except asyncio.TimeoutError:
                 pass
         finally:
             self.checks.pop(member.id, None)
         if not check['packets']:
             return ('No decoded microphone audio reached Kirbo during your test. Make sure you and Kirbo are in '
-                    'the same channel and Kirbo is undeafened. Try /stop, then /listen test:true to reconnect.')
+                    'the same channel and Kirbo is undeafened. Try /stop, then /listen test:true to reconnect.'), []
+        after = voice_recv_dave.summary()
+        decrypt_errors = max(0, after['fail'] - before['fail'])
+        decode_errors = max(0, after['undecodable'] - before['undecodable'])
         heard = ' / '.join(discord.utils.escape_markdown(s) for s in check['heard']) or 'No words recognized.'
-        if check['wake']:
+        if decrypt_errors or decode_errors:
+            outcome = 'Voice reception reported corrupt packets during this test. The transcription cannot be trusted.'
+        elif check['rejected']:
+            outcome = 'The recognizer produced repetitive/unreliable text. The words are not verified.'
+        elif check['wake']:
             outcome = 'Wake phrase recognized.'
         elif not check['level']:
             outcome = 'Voice packets arrived, but only silence reached Kirbo during the test. Try /stop, then /listen test:true to reconnect.'
@@ -357,12 +403,16 @@ class VoiceCommands:
         elif not check['speech']:
             outcome = 'Audio reached Kirbo, but the speech detector found no speech.'
         else:
-            outcome = 'Speech reached Kirbo, but it did not match “Hey Kirbo”.'
+            outcome = 'Audio reached Kirbo, but the recognized words did not match “Hey Kirbo”.'
         if check['ignored']:
             outcome += ' The result was ignored because you left the channel, were muted, or recognition was too far behind.'
-        return (f"{outcome}\nHeard: {heard}\n"
-                f"Poyo: {check['cue'] or 'not requested'}.\n"
-                'This result is private. Kirbo does not save audio or write your words to its logs.')
+        files = sample_files(bytes(check['audio'])) if check['audio'] else []
+        detail = ('Listen to the attached received and converted samples. They contain only your opt-in test audio; '
+                  'Kirbo kept them in memory and uploaded them to this private Discord reply.' if sample else
+                  'This result is private. Kirbo does not save audio or write your words to its logs.')
+        report = (f"{outcome}\nHeard: {heard}\nPoyo: {check['cue'] or 'not requested'}.\n"
+                  f"Receive errors across this voice connection: {decrypt_errors} decryption, {decode_errors} Opus.\n{detail}")
+        return report, files
 
     def transcript(self, user_id, channel_id, text, final, token, received, metrics=None):
         member = self.member(user_id, channel_id)
@@ -372,8 +422,11 @@ class VoiceCommands:
             if text and text not in check['heard']:
                 check['heard'] = (check['heard'] + [' '.join(text.split())[:180]])[-3:]
             check['speech'] = max(check['speech'], (metrics or {}).get('speech', 0))
+            check['rejected'] |= (metrics or {}).get('rejected', False)
             check['wake'] |= bool(WAKE.search(text))
             check['ignored'] |= not member or now - received > WINDOW
+            if check['audio'] is not None:
+                return  # An opt-in recording test must not execute accidental voice commands.
         if not member or now - received > WINDOW or user_id in self.busy:
             return
         self.pending = {u: p for u, p in self.pending.items() if p['expires'] >= now}
@@ -519,8 +572,9 @@ def setup(bot, music, blacklist):
 
     @bot.tree.command(name='listen', description='Join your voice channel and listen for Hey Kirbo.',
                       guilds=[discord.Object(id=music.config.GUILD_ID)])
-    @app_commands.describe(test='Privately show what Kirbo hears when you say Hey Kirbo.')
-    async def listen(interaction: discord.Interaction, test: bool = False):
+    @app_commands.describe(test='Privately show what Kirbo hears when you say Hey Kirbo.',
+                          sample='Opt in to an eight-second recording of ONLY your mic, attached to your private test reply.')
+    async def listen(interaction: discord.Interaction, test: bool = False, sample: bool = False):
         if interaction.guild_id != music.config.GUILD_ID or interaction.user.id in service.blacklist:
             await interaction.response.send_message('This command is unavailable.', ephemeral=True)
             return
@@ -540,10 +594,17 @@ def setup(bot, music, blacklist):
             if not service.ready:
                 raise ValueError('Voice activation needs setup. Check VOICE_SETUP.md and the bot console.')
             await music.connect(interaction.user)
-            if test:
-                await interaction.edit_original_response(content='Voice check started. Say “Hey Kirbo” now. Only you can see the result; your audio will not be saved.')
-                report = await service.check_voice(interaction.user)
-                await interaction.edit_original_response(content=report, allowed_mentions=discord.AllowedMentions.none())
+            if test or sample:
+                prompt = ('Private sample test started. Say “Testing one two three. Hey Kirbo.” Only your mic will be '
+                          'captured for eight seconds and attached here for you to hear. Voice commands from you are paused during this test.' if sample else
+                          'Voice check started. Say “Hey Kirbo” now. Only you can see the result; your audio will not be saved.')
+                await interaction.edit_original_response(content=prompt)
+                report, files = await service.check_voice(interaction.user, sample=sample)
+                try:
+                    await interaction.edit_original_response(content=report, attachments=files, allowed_mentions=discord.AllowedMentions.none())
+                finally:
+                    for file in files:
+                        file.close()
             else:
                 await interaction.edit_original_response(content='Listening for “Hey Kirbo” in your voice channel.')
         except (ValueError, discord.DiscordException, OSError) as error:

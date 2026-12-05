@@ -1,5 +1,7 @@
 import asyncio
 import os
+import logging
+from importlib.metadata import version
 import discord, config, music, task_manager
 from discord.ext import commands, tasks
 import command_handler
@@ -52,6 +54,8 @@ async def on_ready():
 
 
 async def main():
+    logging.getLogger(__name__).info('Audio libraries: discord.py=%s, davey=%s, voice_activation=%s',
+                                    discord.__version__, version('davey'), voice_commands.enabled())
     from web.app import start
     runner = None
     async with bot:

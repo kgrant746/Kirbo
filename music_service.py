@@ -408,6 +408,12 @@ class MusicController:
                                 done.set_result(error)
                         loop.call_soon_threadsafe(finish)
                     vc.play(source, after=after, **({'bitrate': 96} if self.workbench.key else {}))
+                    connection = getattr(vc, '_connection', None)
+                    bot_voice = getattr(getattr(self.guild, 'me', None), 'voice', None)
+                    log.info('Music output: client=%s, DAVE=%s, encrypted=%s, server_muted=%s, source=%s',
+                             type(vc).__name__, getattr(connection, 'dave_protocol_version', 'unknown'),
+                             getattr(connection, 'can_encrypt', 'unknown'), getattr(bot_voice, 'mute', 'unknown'),
+                             'PCM' if self.workbench.key else 'Opus')
                     self.loading = False
                     self.changed('Kirbo', f"started playing {row['title']}")
                     while not done.done():
