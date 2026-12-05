@@ -1,4 +1,9 @@
-discord.py>=2.6.4
+discord.py[voice]>=2.7.1,<2.8
+discord-ext-voice-recv==0.5.2a179
+davey>=0.2.0,<0.3
+# Receive-side DAVE support is not released upstream yet; keep the reviewed revision fixed.
+voice-recv-dave @ https://github.com/omarthailand2231/voice-recv-dave/archive/bd6e5e956d0ce626e6f7da234890891cba3e9b87.zip
+faster-whisper>=1.2.1,<2
 PyNaCl>=1.5.0
 python-dotenv>=1.1.0
 yt-dlp[default]>=2025.09.26

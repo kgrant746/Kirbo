@@ -205,6 +205,7 @@ class MusicController:
         self.source = None
         self.instance = uuid.uuid4().hex
         self.connect_lock = asyncio.Lock()
+        self.voice_commands = None
         self.workbench = WorkbenchControl(self)
         self.spotify = spotipy.Spotify(auth_manager=spotipy.SpotifyClientCredentials(
             client_id=config.SPOTIFY_CLIENT_ID, client_secret=config.SPOTIFY_CLIENT_SECRET,
@@ -242,12 +243,18 @@ class MusicController:
                 raise ValueError('The target member has left voice or entered an unavailable channel.')
             if not vc:
                 channel = channel or self.fallback_voice_channel(guild)
-                vc = await channel.connect()
+                options = {'cls': self.voice_commands.client_type, 'self_deaf': False} if self.voice_commands else {}
+                vc = await channel.connect(**options)
             elif channel and vc.channel.id != channel.id:
                 if not follow and (vc.is_playing() or vc.is_paused() or self.loading):
                     raise ValueError("Join Kirbo’s current voice channel to control playback.")
                 await vc.move_to(channel)
             self.stopping = False
+            if self.voice_commands:
+                try:
+                    await self.voice_commands.listen(vc)
+                except Exception:
+                    log.exception('Voice activation could not attach; music playback remains available. See VOICE_SETUP.md.')
             return vc
 
     def fallback_voice_channel(self, guild):
@@ -443,7 +450,7 @@ class MusicController:
             if self.queue and not self.stopping and self.guild and self.guild.voice_client:
                 self.kick()
 
-    async def control(self, action, actor, member=None):
+    async def control(self, action, actor, member=None, *, disconnect=True):
         vc = self.guild.voice_client if self.guild else None
         if member and vc and (not member.voice or not member.voice.channel or member.voice.channel.id != vc.channel.id):
             raise ValueError("Join Kirbo’s voice channel to control playback.")
@@ -456,7 +463,8 @@ class MusicController:
             self.queue.clear()
             if vc:
                 vc.stop()
-                await vc.disconnect()
+                if disconnect:
+                    await vc.disconnect()
             self.current, self.source, self.loading, self.paused = None, None, False, False
         elif action == 'skip':
             self.generation += 1

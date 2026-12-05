@@ -71,6 +71,8 @@ Cloudflare’s [tunnel setup guide](https://developers.cloudflare.com/cloudflare
 
 ## 3. Normal startup
 
+For the optional local **Hey Kirbo** voice controls and poyo acknowledgment, see [VOICE_SETUP.md](VOICE_SETUP.md). Voice activation defaults to enabled; `VOICE_ENABLED=false` disables it. Startup prepares its local speech model on first use.
+
 Double-click **start_bot.bat**. It uses the project’s virtual environment, installs missing requirements, and starts both services. It no longer uses a hard-coded checkout path. `setup.bat` still creates the environment and updates dependencies when you explicitly run it. Keep your working FFmpeg and Deno installations.
 
 Cloudflared runs as the Windows service installed above; you do not start another bot or website terminal. The website works while the bot computer and tunnel are running. To temporarily run only the Discord bot, set `WEB_ENABLED=false`.

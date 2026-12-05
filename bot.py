@@ -7,6 +7,8 @@ from task_manager import holiday_check, run_holiday_check, nightly_update, set_c
 import curseforge_check
 from discord_profile import DiscordProfile
 import join_soundboard
+import voice_commands
+import private
 
 # TO UPDATE DEPENDENCIES: pip install -r requirements.txt --upgrade
 
@@ -18,12 +20,14 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 
 command_handler.setup_all(bot)
 music.setup_music(bot)
+voice = voice_commands.setup(bot, bot.music, private.BLACKLISTED_USERS)
 join_soundboard.setup(bot, bot.music, config)
 profile = DiscordProfile(bot, bot.music)
 
 
 @bot.event
 async def on_ready():
+    voice.start()
     profile.start()
     await profile.update_description()
     guild = discord.Object(id=config.GUILD_ID)
@@ -56,6 +60,7 @@ async def main():
                 runner = await start(bot.music)
             await bot.start(config.TOKEN)
         finally:
+            await voice.close()
             await profile.close()
             if runner:
                 await runner.cleanup()

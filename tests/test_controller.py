@@ -167,6 +167,43 @@ class ControllerCase(unittest.IsolatedAsyncioTestCase):
 
 
 class ControllerTests(ControllerCase):
+    async def test_voice_enabled_connection_uses_receive_client_without_self_deafening(self):
+        receiver = SimpleNamespace(client_type=object(), listen=AsyncMock())
+        self.music.voice_commands = receiver
+        channel = SimpleNamespace(connect=AsyncMock(return_value=self.vc))
+        self.guild.voice_client = None
+        member = SimpleNamespace(voice=SimpleNamespace(channel=channel))
+        self.assertIs(await self.music.connect(member), self.vc)
+        channel.connect.assert_awaited_once_with(cls=receiver.client_type, self_deaf=False)
+        receiver.listen.assert_awaited_once_with(self.vc)
+
+    async def test_voice_listener_failure_does_not_prevent_playing_a_song(self):
+        self.music.voice_commands = SimpleNamespace(listen=AsyncMock(side_effect=RuntimeError('receiver failed')))
+        self.music.resolve = AsyncMock(return_value=track('song'))
+        self.music.kick = lambda: None
+        with self.assertLogs('music_service', level='ERROR'):
+            await self.music.add('song', SimpleNamespace(voice=None), 'friend')
+        self.assertEqual(len(self.music.queue), 1)
+
+    async def test_voice_stop_clears_music_and_can_play_again_without_leaving(self):
+        self.vc.disconnect = AsyncMock()
+        self.vc.stop = Mock()
+        member = SimpleNamespace(voice=SimpleNamespace(channel=self.vc.channel))
+        self.music.current = track('current')
+        self.music.queue = [track('next')]
+        await self.music.control('stop', 'friend', member, disconnect=False)
+        self.vc.stop.assert_called_once()
+        self.vc.disconnect.assert_not_awaited()
+        self.assertIsNone(self.music.current)
+        self.assertEqual(self.music.queue, [])
+        self.music.resolve = AsyncMock(return_value=track('new song'))
+        self.music.kick = Mock()
+        await self.music.add('new song', member, 'friend')
+        self.assertFalse(self.music.stopping)
+        self.music.kick.assert_called_once()
+        await self.music.control('stop', 'friend', member)
+        self.vc.disconnect.assert_awaited_once()
+
     async def test_spotify_copy_preserves_exact_ids_order_and_skips_wrong_recordings(self):
         mirror = SpotifyMirror(self.music, 'https://kirbo.bot/api/spotify/callback')
         remote = 'r' * 22

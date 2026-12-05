@@ -1,0 +1,237 @@
+import asyncio
+import array
+import math
+import threading
+import time
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+import discord
+
+from voice_commands import SpeechWorker, VoiceCommands, WAKE, parse_command
+
+
+class ParserTests(unittest.TestCase):
+    def test_music_commands_keep_song_and_playlist_names(self):
+        for words, expected in (
+            ('play Satellite Guster', ('play', 'Satellite Guster', False)),
+            ('Please play next Satellite!', ('playnext', 'Satellite', False)),
+            ('play playlist Road Trip', ('playlist', 'Road Trip', False)),
+            ('shuffle the playlist Road Trip.', ('playlist', 'Road Trip', True)),
+            ('skip this song', ('skip', '', False)),
+            ('pause', ('pause', '', False)),
+            ('resume', ('resume', '', False)),
+            ('stop', ('stop', '', False)),
+            ('shuffle the queue', ('shuffle', '', False)),
+            ('clear queue', ('clear', '', False)),
+            ('what is playing?', ('nowplaying', '', False)),
+            ('show queue', ('queue', '', False)),
+        ):
+            with self.subTest(words=words):
+                self.assertEqual(parse_command(words), expected)
+        for text in ('I told him to stop', 'play', 'delete every playlist', 'run something'):
+            self.assertIsNone(parse_command(text))
+
+    def test_wake_requires_both_words(self):
+        for text in ('Hey Kirbo', 'Hey, Kirbo!', 'hey kirby, play Satellite', 'Hay Kerbo'):
+            self.assertIsNotNone(WAKE.search(text))
+        for text in ('Kirbo play this', 'hey everyone', 'play Kirby music', 'they kirbo'):
+            self.assertIsNone(WAKE.search(text))
+
+    def test_worker_bounds_memory_and_discards_audio_on_shutdown(self):
+        worker = SpeechWorker(Mock(), Mock())
+        for i in range(1000):
+            worker.push(i, 4, b'\0' * 3840)
+        self.assertEqual(worker.incoming.qsize(), 250)
+        worker.stopped.set()
+        worker.run()
+        self.assertTrue(worker.incoming.empty())
+        self.assertFalse(worker.speakers)
+
+    def test_worker_keeps_speakers_separate_and_never_transcribes_silence(self):
+        emitted = []
+        done = threading.Event()
+        def emit(*args):
+            emitted.append(args)
+            if len(emitted) == 2:
+                done.set()
+        model = Mock()
+        model.transcribe.return_value = ([SimpleNamespace(text='Hey Kirbo', no_speech_prob=0.01, avg_logprob=-0.1)], None)
+        worker = SpeechWorker(model, emit)
+        samples = array.array('h', (int(3000 * math.sin(i / 5)) for i in range(48000)))
+        pcm = array.array('h', (v for v in samples for _ in range(2))).tobytes()
+        worker.start()
+        try:
+            worker.push(1, 4, pcm)
+            worker.push(2, 4, pcm)
+            worker.push(3, 4, b'\0' * 3840)
+            self.assertTrue(done.wait(8))
+            self.assertEqual({r[0] for r in emitted}, {1, 2})
+            self.assertTrue(all(r[3] for r in emitted))
+            self.assertNotEqual(emitted[0][4], emitted[1][4])
+        finally:
+            worker.stopped.set()
+            worker.join(timeout=5)
+        self.assertFalse(worker.is_alive())
+
+    def test_slow_recognition_does_not_cut_off_another_speakers_audio(self):
+        decoding, release = threading.Event(), threading.Event()
+        model = Mock()
+        def transcribe(*args, **kwargs):
+            decoding.set()
+            release.wait(5)
+            return [], None
+        model.transcribe.side_effect = transcribe
+        worker = SpeechWorker(model, Mock())
+        worker.start()
+        pcm = array.array('h', [1500, 1500] * 48000).tobytes()
+        try:
+            worker.push(1, 4, pcm)
+            self.assertTrue(decoding.wait(3))
+            worker.push(2, 4, pcm)
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                with worker.job_lock:
+                    captured = any(s['user'] == 2 and final for s, final in worker.jobs.values())
+                if captured:
+                    break
+                time.sleep(0.02)
+            self.assertTrue(captured, 'Audio capture must continue while the recognizer is busy')
+        finally:
+            release.set()
+            worker.stopped.set()
+            worker.join(timeout=5)
+        self.assertFalse(worker.is_alive())
+
+
+class VoiceCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.channel = SimpleNamespace(id=4, send=AsyncMock(), send_sound=AsyncMock())
+        self.vc = SimpleNamespace(channel=self.channel, is_connected=lambda: True)
+        self.members = {i: SimpleNamespace(id=i, name=f'friend{i}', bot=False,
+            voice=SimpleNamespace(channel=self.channel, mute=False, self_mute=False, suppress=False)) for i in (1, 2, 3)}
+        self.guild = SimpleNamespace(id=42, voice_client=self.vc, get_member=self.members.get)
+        self.channel.guild = self.guild
+        self.music = SimpleNamespace(guild=self.guild, config=SimpleNamespace(GUILD_ID=42),
+            connect_lock=asyncio.Lock(), add=AsyncMock(), control=AsyncMock(), changed=Mock(),
+            enqueue_playlist=AsyncMock(), store=SimpleNamespace(playlist=Mock(return_value=None), playlists=lambda: []))
+        self.bot = SimpleNamespace(get_channel=lambda ident: self.channel if ident == 4 else None)
+        self.service = VoiceCommands(self.bot, self.music, {3})
+        self.service.ready = True
+        self.service.sound = object()
+
+    def say(self, user, text, *, final=True, token='utterance', channel=4, received=None):
+        self.service.transcript(user, channel, text, final, token, received or time.monotonic())
+
+    async def drain(self):
+        while self.service.tasks:
+            await asyncio.gather(*self.service.tasks)
+
+    async def asyncTearDown(self):
+        await self.drain()
+        await self.service.close()
+
+    async def test_inline_command_plays_cue_once_and_reuses_controller(self):
+        self.say(1, 'Hey Kirbo, play Satellite Guster', final=False)
+        self.music.add.assert_not_awaited()
+        self.say(1, 'Hey Kirbo, play Satellite Guster')
+        await self.drain()
+        self.channel.send_sound.assert_awaited_once_with(self.service.sound)
+        self.music.add.assert_awaited_once_with('Satellite Guster', self.members[1], 'friend1', False)
+        self.say(1, 'Hey Kirbo, play Satellite Guster')
+        await self.drain()
+        self.assertEqual(self.music.add.await_count, 1)
+
+    async def test_only_woken_speaker_can_issue_next_utterance(self):
+        self.say(1, 'Hey Kirbo')
+        self.say(2, 'stop', token='other')
+        self.say(1, 'pause', token='follow-up')
+        await self.drain()
+        self.music.control.assert_awaited_once_with('pause', 'friend1', self.members[1])
+        self.say(1, 'stop', token='without-a-new-wake')
+        await self.drain()
+        self.assertEqual(self.music.control.await_count, 1)
+
+    async def test_expired_wake_and_stale_audio_do_nothing(self):
+        self.say(1, 'Hey Kirbo')
+        self.service.pending[1]['expires'] = time.monotonic() - 1
+        self.say(1, 'stop', token='late')
+        self.say(2, 'Hey Kirbo stop', token='stale', received=time.monotonic() - 20)
+        await self.drain()
+        self.music.control.assert_not_awaited()
+
+    async def test_blacklisted_muted_and_wrong_channel_speakers_are_denied(self):
+        self.say(3, 'Hey Kirbo stop')
+        self.say(1, 'Hey Kirbo stop', channel=100)
+        self.members[2].voice.self_mute = True
+        self.say(2, 'Hey Kirbo stop')
+        await self.drain()
+        self.music.control.assert_not_awaited()
+        self.channel.send_sound.assert_not_awaited()
+
+    async def test_departure_after_wake_prevents_command(self):
+        self.say(1, 'Hey Kirbo stop')
+        self.members[1].voice = None
+        await self.drain()
+        self.music.control.assert_not_awaited()
+        self.channel.send_sound.assert_not_awaited()
+
+    async def test_saved_playlist_queue_is_shared_and_supports_shuffle(self):
+        saved = dict(name='Road Trip', tracks=[{'query': 'song'}])
+        self.music.store.playlist.return_value = saved
+        self.say(1, 'Hey Kirbo shuffle playlist Road Trip')
+        await self.drain()
+        self.music.enqueue_playlist.assert_awaited_once_with(saved['tracks'], self.members[1], 'friend1', True)
+
+    async def test_spoken_stop_keeps_the_listener_connected(self):
+        self.say(1, 'Hey Kirbo stop')
+        await self.drain()
+        self.music.control.assert_awaited_once_with('stop', 'friend1', self.members[1], disconnect=False)
+
+    async def test_two_speakers_can_add_songs_concurrently(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def add(*args):
+            if self.music.add.await_count == 2:
+                entered.set()
+            await release.wait()
+        self.music.add.side_effect = add
+        self.say(1, 'Hey Kirbo play first')
+        self.say(2, 'Hey Kirbo play second', token='two')
+        await asyncio.wait_for(entered.wait(), 3)
+        release.set()
+        await self.drain()
+        self.assertEqual(self.music.add.await_count, 2)
+
+    async def test_failed_command_allows_next_command(self):
+        self.music.control.side_effect = ValueError('Playback is unavailable.')
+        self.say(1, 'Hey Kirbo pause')
+        await self.drain()
+        self.assertFalse(self.service.busy)
+        self.channel.send.assert_awaited_once()
+
+    async def test_skip_client_does_not_stop_voice_reception(self):
+        with patch('voice_recv_dave.install', return_value=True):
+            self.service.configure_client()
+        client = object.__new__(self.service.client_type)
+        client.stop_playing, client.stop_listening = Mock(), Mock()
+        client.stop()
+        client.stop_playing.assert_called_once()
+        client.stop_listening.assert_not_called()
+        client._id_to_ssrc, client._ssrc_to_id, client._reader = {1: 10}, {10: 1}, None
+        client._remove_ssrc(user_id=1)
+        self.assertEqual(client._ssrc_to_id, {})
+
+    async def test_prepare_reuses_existing_sound_and_does_not_duplicate_it(self):
+        sound = SimpleNamespace(name='Kirbo Poyo', available=True)
+        self.guild.fetch_soundboard_sounds = AsyncMock(return_value=[sound])
+        self.guild.create_soundboard_sound = AsyncMock()
+        self.service.join_occupied = AsyncMock()
+        with patch('voice_commands.load_model', return_value=Mock()):
+            await self.service.prepare()
+        self.assertIs(self.service.sound, sound)
+        self.guild.create_soundboard_sound.assert_not_awaited()
+
+
+if __name__ == '__main__':
+    unittest.main()
