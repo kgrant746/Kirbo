@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import audioop
-from collections import OrderedDict
+from collections import OrderedDict, deque
 import logging
 import os
 from pathlib import Path
@@ -18,8 +18,10 @@ from discord import app_commands
 
 ROOT = Path(__file__).parent
 log = logging.getLogger(__name__)
-WAKE = re.compile(r'\b(?:hey|hay)[\s,]+(?:kirbo|kirby|kerbo|curbo|curb oh|cur bow)\b', re.I)
+WAKE = re.compile(
+    r'\b(?:hey|hay)[\s,!.\-]*(?:kirbo|kirby|kerbo|curbo|carbo|kerbal|curb[\s-]+oh|cur[\s-]+bow)\b', re.I)
 WINDOW = 10
+MIN_VOICE_LEVEL = 16
 SOUND_NAME = 'Kirbo Poyo'
 SPEECH_PROMPT = 'Kirbo music commands: Hey Kirbo. Play, play next, play playlist, skip, stop, pause, resume, shuffle, clear queue.'
 
@@ -71,6 +73,7 @@ class SpeechWorker(threading.Thread):
         self.incoming = queue.Queue(maxsize=250)
         self.stopped = threading.Event()
         self.speakers = {}
+        self.preroll = OrderedDict()
         self.jobs = OrderedDict()
         self.job_lock = threading.Condition()
         self.decoder = threading.Thread(target=self.decode, name='kirbo-transcribe', daemon=True)
@@ -86,16 +89,20 @@ class SpeechWorker(threading.Thread):
         import numpy as np
         samples = np.frombuffer(speaker['pcm'], dtype='<i2').astype(np.float32) / 32768
         if len(samples) < 6400:
+            self.emit(speaker['user'], speaker['channel'], '', final, speaker['token'], speaker['last'],
+                      dict(duration=len(samples) / 16000, speech=0, short=True))
             return
-        segments, _ = self.model.transcribe(
+        segments, info = self.model.transcribe(
             samples, language='en', beam_size=1, best_of=1, temperature=0,
             condition_on_previous_text=False, vad_filter=True,
+            vad_parameters=dict(threshold=0.3, min_silence_duration_ms=500, speech_pad_ms=300),
             initial_prompt=SPEECH_PROMPT,
         )
+        # Match Whisper's rule: reject only when BOTH speech and text confidence are low.
         text = ' '.join(s.text.strip() for s in segments
-                        if s.no_speech_prob < 0.6 and s.avg_logprob > -1.0)
-        if text:
-            self.emit(speaker['user'], speaker['channel'], text, final, speaker['token'], speaker['last'])
+                        if s.no_speech_prob <= 0.6 or s.avg_logprob >= -1.0)
+        self.emit(speaker['user'], speaker['channel'], text, final, speaker['token'], speaker['last'],
+                  dict(duration=len(samples) / 16000, speech=getattr(info, 'duration_after_vad', 0), short=False))
 
     def finish(self, key):
         speaker = self.speakers.pop(key)
@@ -141,11 +148,18 @@ class SpeechWorker(threading.Thread):
                     if old and received - old['last'] > 0.65:
                         self.finish(key)
                     mono = audioop.tomono(pcm, 2, 0.5, 0.5)
-                    speaking = audioop.rms(mono, 2) > 160
+                    recent = self.preroll.setdefault(key, deque(maxlen=10))
+                    recent.append((mono, received))
+                    self.preroll.move_to_end(key)
+                    if len(self.preroll) > 32:
+                        self.preroll.popitem(last=False)
+                    speaking = audioop.rms(mono, 2) > MIN_VOICE_LEVEL
                     if speaking or key in self.speakers:
                         if key not in self.speakers and len(self.speakers) < 32:
                             self.speakers[key] = dict(user=user, channel=channel, pcm=bytearray(),
                                 token=uuid.uuid4().hex, last=received, packet=received, preview=received, rate=None)
+                            # Include quiet consonants immediately before the first louder frame.
+                            mono = b''.join(data for data, stamp in recent if received - stamp <= 0.2)
                         speaker = self.speakers.get(key)
                         if speaker:
                             converted, speaker['rate'] = audioop.ratecv(mono, 2, 1, 48000, 16000, speaker['rate'])
@@ -169,6 +183,7 @@ class SpeechWorker(threading.Thread):
                 log.exception('Voice recognition failed; continuing to listen')
                 self.speakers.clear()
         self.speakers.clear()
+        self.preroll.clear()
         self.decoder.join()
         self.jobs.clear()
         while not self.incoming.empty():
@@ -194,6 +209,7 @@ class VoiceCommands:
         self.cue_lock = asyncio.Lock()
         self.loop = None
         self.client_type = None
+        self.checks = {}
 
     def configure_client(self):
         from discord.ext import voice_recv
@@ -280,6 +296,9 @@ class VoiceCommands:
 
                 def write(self, user, data):
                     if user and not user.bot and user.id not in service.blacklist and data.pcm:
+                        if user.id in service.checks:
+                            service.loop.call_soon_threadsafe(service.check_audio, user.id, client.channel.id,
+                                                             audioop.rms(data.pcm, 2))
                         service.worker.push(user.id, client.channel.id, data.pcm)
 
                 def cleanup(self):
@@ -302,9 +321,59 @@ class VoiceCommands:
             return None
         return member
 
-    def transcript(self, user_id, channel_id, text, final, token, received):
+    def check_audio(self, user_id, channel_id, level):
+        check = self.checks.get(user_id)
+        if check and check['channel'] == channel_id:
+            check['packets'] += 1
+            check['level'] = max(check['level'], level)
+
+    async def check_voice(self, member, *, timeout=15):
+        if member.id in self.checks:
+            raise ValueError('Your voice check is already running.')
+        vc = self.music.guild.voice_client
+        bot_voice = getattr(getattr(self.music.guild, 'me', None), 'voice', None)
+        if bot_voice and (bot_voice.deaf or bot_voice.self_deaf):
+            return 'Kirbo is deafened. Right-click Kirbo in voice, turn off Server Deafen, then try again.'
+        check = dict(channel=vc.channel.id, packets=0, level=0, heard=[], speech=0,
+                     cue=None, wake=False, ignored=False, done=asyncio.Event())
+        self.checks[member.id] = check
+        try:
+            try:
+                await asyncio.wait_for(check['done'].wait(), timeout)
+            except asyncio.TimeoutError:
+                pass
+        finally:
+            self.checks.pop(member.id, None)
+        if not check['packets']:
+            return ('No decoded microphone audio reached Kirbo during your test. Make sure you and Kirbo are in '
+                    'the same channel and Kirbo is undeafened. Try /stop, then /listen test:true to reconnect.')
+        heard = ' / '.join(discord.utils.escape_markdown(s) for s in check['heard']) or 'No words recognized.'
+        if check['wake']:
+            outcome = 'Wake phrase recognized.'
+        elif not check['level']:
+            outcome = 'Voice packets arrived, but only silence reached Kirbo during the test. Try /stop, then /listen test:true to reconnect.'
+        elif check['level'] <= MIN_VOICE_LEVEL:
+            outcome = 'Audio reached Kirbo, but the microphone signal was too quiet.'
+        elif not check['speech']:
+            outcome = 'Audio reached Kirbo, but the speech detector found no speech.'
+        else:
+            outcome = 'Speech reached Kirbo, but it did not match “Hey Kirbo”.'
+        if check['ignored']:
+            outcome += ' The result was ignored because you left the channel, were muted, or recognition was too far behind.'
+        return (f"{outcome}\nHeard: {heard}\n"
+                f"Poyo: {check['cue'] or 'not requested'}.\n"
+                'This result is private. Kirbo does not save audio or write your words to its logs.')
+
+    def transcript(self, user_id, channel_id, text, final, token, received, metrics=None):
         member = self.member(user_id, channel_id)
         now = time.monotonic()
+        check = self.checks.get(user_id)
+        if check and check['channel'] == channel_id:
+            if text and text not in check['heard']:
+                check['heard'] = (check['heard'] + [' '.join(text.split())[:180]])[-3:]
+            check['speech'] = max(check['speech'], (metrics or {}).get('speech', 0))
+            check['wake'] |= bool(WAKE.search(text))
+            check['ignored'] |= not member or now - received > WINDOW
         if not member or now - received > WINDOW or user_id in self.busy:
             return
         self.pending = {u: p for u, p in self.pending.items() if p['expires'] >= now}
@@ -336,6 +405,10 @@ class VoiceCommands:
     async def cue(self, user_id, channel_id):
         async with self.cue_lock:
             if not self.member(user_id, channel_id) or time.monotonic() - self.last_cue < 2.1:
+                check = self.checks.get(user_id)
+                if check and check['channel'] == channel_id:
+                    check['cue'] = 'another poyo is already playing' if self.member(user_id, channel_id) else 'you left or became muted'
+                    check['done'].set()
                 return
             vc = self.music.guild.voice_client
             try:
@@ -344,7 +417,15 @@ class VoiceCommands:
                         return
                     await vc.channel.send_sound(self.sound)
                     self.last_cue = time.monotonic()
+                    check = self.checks.get(user_id)
+                    if check and check['channel'] == channel_id:
+                        check['cue'] = 'sent to Discord; check your Soundboard Volume if you could not hear it'
+                        check['done'].set()
             except (discord.DiscordException, OSError):
+                check = self.checks.get(user_id)
+                if check and check['channel'] == channel_id:
+                    check['cue'] = 'failed; check Speak / Use Soundboard and that Kirbo is unmuted and undeafened'
+                    check['done'].set()
                 log.exception('Could not play the poyo cue. Check Use Soundboard, Speak, and that Kirbo is not deafened.')
 
     async def reply(self, channel_id, message):
@@ -421,6 +502,9 @@ class VoiceCommands:
         if self.worker:
             await asyncio.to_thread(self.worker.join)
         self.pending.clear()
+        for check in self.checks.values():
+            check['done'].set()
+        self.checks.clear()
 
 
 def setup(bot, music, blacklist):
@@ -435,7 +519,8 @@ def setup(bot, music, blacklist):
 
     @bot.tree.command(name='listen', description='Join your voice channel and listen for Hey Kirbo.',
                       guilds=[discord.Object(id=music.config.GUILD_ID)])
-    async def listen(interaction: discord.Interaction):
+    @app_commands.describe(test='Privately show what Kirbo hears when you say Hey Kirbo.')
+    async def listen(interaction: discord.Interaction, test: bool = False):
         if interaction.guild_id != music.config.GUILD_ID or interaction.user.id in service.blacklist:
             await interaction.response.send_message('This command is unavailable.', ephemeral=True)
             return
@@ -455,7 +540,12 @@ def setup(bot, music, blacklist):
             if not service.ready:
                 raise ValueError('Voice activation needs setup. Check VOICE_SETUP.md and the bot console.')
             await music.connect(interaction.user)
-            await interaction.edit_original_response(content='Listening for “Hey Kirbo” in your voice channel.')
+            if test:
+                await interaction.edit_original_response(content='Voice check started. Say “Hey Kirbo” now. Only you can see the result; your audio will not be saved.')
+                report = await service.check_voice(interaction.user)
+                await interaction.edit_original_response(content=report, allowed_mentions=discord.AllowedMentions.none())
+            else:
+                await interaction.edit_original_response(content='Listening for “Hey Kirbo” in your voice channel.')
         except (ValueError, discord.DiscordException, OSError) as error:
             await interaction.edit_original_response(content=str(error)[:1800])
     return service

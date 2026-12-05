@@ -34,7 +34,8 @@ class ParserTests(unittest.TestCase):
             self.assertIsNone(parse_command(text))
 
     def test_wake_requires_both_words(self):
-        for text in ('Hey Kirbo', 'Hey, Kirbo!', 'hey kirby, play Satellite', 'Hay Kerbo'):
+        for text in ('Hey Kirbo', 'Hey, Kirbo!', 'hey kirby, play Satellite', 'Hay Kerbo',
+                     'Hey Carbo', 'Hey Kerbal', 'Heykirbo', 'Hey! Kirbo', 'Hey, cur bow'):
             self.assertIsNotNone(WAKE.search(text))
         for text in ('Kirbo play this', 'hey everyone', 'play Kirby music', 'they kirbo'):
             self.assertIsNone(WAKE.search(text))
@@ -70,6 +71,40 @@ class ParserTests(unittest.TestCase):
             self.assertEqual({r[0] for r in emitted}, {1, 2})
             self.assertTrue(all(r[3] for r in emitted))
             self.assertNotEqual(emitted[0][4], emitted[1][4])
+        finally:
+            worker.stopped.set()
+            worker.join(timeout=5)
+        self.assertFalse(worker.is_alive())
+
+    def test_short_wake_is_not_rejected_by_an_extra_confidence_gate(self):
+        emitted = Mock()
+        model = Mock()
+        model.transcribe.return_value = ([
+            SimpleNamespace(text='Hey Kirbo', no_speech_prob=0.05, avg_logprob=-1.2),
+        ], SimpleNamespace(duration_after_vad=0.8))
+        worker = SpeechWorker(model, emitted)
+        worker.transcribe(dict(pcm=b'\1\0' * 16000, user=1, channel=4, token='wake', last=1), True)
+        self.assertEqual(emitted.call_args.args[2], 'Hey Kirbo')
+        model.transcribe.return_value = ([
+            SimpleNamespace(text='Hey Kirbo', no_speech_prob=0.9, avg_logprob=-1.5),
+        ], SimpleNamespace(duration_after_vad=0))
+        worker.transcribe(dict(pcm=b'\1\0' * 16000, user=1, channel=4, token='wake', last=1), True)
+        self.assertEqual(emitted.call_args.args[2], '')
+
+    def test_quiet_speech_reaches_recognition(self):
+        done = threading.Event()
+        model = Mock()
+        model.transcribe.return_value = ([
+            SimpleNamespace(text='Hey Kirbo', no_speech_prob=0.01, avg_logprob=-0.1),
+        ], SimpleNamespace(duration_after_vad=0.6))
+        worker = SpeechWorker(model, lambda *args: done.set())
+        samples = array.array('h', (int(75 * math.sin(i / 5)) for i in range(48000)))
+        pcm = array.array('h', (v for v in samples for _ in range(2))).tobytes()
+        self.assertLess(max(abs(s) for s in samples), 160)
+        worker.start()
+        try:
+            worker.push(1, 4, pcm)
+            self.assertTrue(done.wait(5), 'Quiet speech used to be discarded before Whisper could hear it')
         finally:
             worker.stopped.set()
             worker.join(timeout=5)
@@ -231,6 +266,44 @@ class VoiceCommandTests(unittest.IsolatedAsyncioTestCase):
             await self.service.prepare()
         self.assertIs(self.service.sound, sound)
         self.guild.create_soundboard_sound.assert_not_awaited()
+
+    async def test_private_voice_check_reports_only_requesters_words_and_cue(self):
+        result = asyncio.create_task(self.service.check_voice(self.members[1], timeout=1))
+        await asyncio.sleep(0)
+        self.service.check_audio(2, 4, 2000)
+        self.service.check_audio(1, 5, 3000)
+        self.assertEqual(self.service.checks[1]['packets'], 0)
+        self.service.check_audio(1, 4, 500)
+        self.say(2, 'a private conversation', token='someone-else')
+        self.say(1, 'Hey Carbo')
+        report = await result
+        self.assertIn('Wake phrase recognized', report)
+        self.assertIn('Hey Carbo', report)
+        self.assertIn('sent to Discord', report)
+        self.assertNotIn('private conversation', report)
+        self.assertNotIn(1, self.service.checks)
+
+    async def test_private_voice_check_explains_no_audio_without_recording(self):
+        report = await self.service.check_voice(self.members[1], timeout=0.01)
+        self.assertIn('No decoded microphone audio', report)
+        self.assertFalse(self.service.checks)
+
+    async def test_private_voice_check_separates_vad_miss_from_unmatched_words(self):
+        for text, speech, expected in (
+            ('', 0, 'speech detector found no speech'),
+            ('Hello world', 1, 'did not match'),
+        ):
+            result = asyncio.create_task(self.service.check_voice(self.members[1], timeout=0.03))
+            await asyncio.sleep(0)
+            self.service.check_audio(1, 4, 500)
+            self.service.transcript(1, 4, text, True, 'test', time.monotonic(), dict(speech=speech))
+            self.assertIn(expected, await result)
+
+    async def test_private_voice_check_explains_deafened_bot(self):
+        self.guild.me = SimpleNamespace(voice=SimpleNamespace(deaf=True, self_deaf=False))
+        report = await self.service.check_voice(self.members[1], timeout=0.01)
+        self.assertIn('Kirbo is deafened', report)
+        self.assertFalse(self.service.checks)
 
 
 if __name__ == '__main__':
