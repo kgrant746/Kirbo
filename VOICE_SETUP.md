@@ -7,7 +7,7 @@ On the **bot computer**, pull the changes and run **start_bot.bat** as usual. It
 1. Open **Team Rocket 2.0 → Server Settings → Roles → Kirbo → Permissions**. Enable **View Channels**, **Connect**, **Speak**, and **Use Soundboard**. Also allow **Send Messages** if you want errors and queue / now-playing answers in the voice channel's text chat. Channel overrides must allow these permissions too. Administrator is unnecessary.
 2. Give Kirbo **Create Expressions** so it can upload the included `assets/poyo-kirby.mp3` once, named **Kirbo Poyo**. This uses one server soundboard slot. Alternatively, upload that file yourself under **Server Settings → Soundboard**, with the exact name **Kirbo Poyo**. Kirbo reuses that sound on later starts; it does not upload another copy. A full soundboard or denied upload is reported in the console and must be fixed before voice activation starts. You can remove Create Expressions after the sound has been created.
 3. Run **start_bot.bat** and join a normal voice channel. Kirbo automatically starts listening when connected; **/listen** is an optional way to summon it. Make sure Kirbo is **not deafened** or muted. You do not need to enable a new privileged intent in the Developer Portal. An existing Administrator role already includes the server permissions above; it does not override being deafened.
-4. Say **“Hey Kirbo”**, hear poyo, then say your command. You can also say **“Hey Kirbo, play Satellite by Guster”** in one sentence. The command window lasts ten seconds and belongs to the person who said the wake phrase. Say the wake phrase again for another command.
+4. Say **“Hey Kirbo”**, hear poyo, then say your command. You can also say **“Hey Kirbo, play Satellite by Guster”** in one sentence. You have ten seconds after poyo to **begin** the command. The window belongs to the person who said the wake phrase. Say the wake phrase again for another command.
 
 ## Commands
 
@@ -22,6 +22,10 @@ On the **bot computer**, pull the changes and run **start_bot.bat** as usual. It
 | `show queue`, `what is playing` | Posts the answer in the voice channel's text chat |
 
 Say saved playlist names as they appear on the website. Spoken Spotify URLs are not practical; import a Spotify playlist on the website first, then request it by its saved name. The normal `/playlist` command still accepts Spotify links.
+
+Kirbo posts a confirmation in the voice channel's text chat when it adds a song or playlist or changes playback. The console also logs `Voice command accepted: action=...` without logging the spoken request. Unknown filler words do not consume your command window.
+
+The listening deadline uses **when speech was captured**, rather than when the computer finished transcribing it. A request started inside the window can finish recognition afterward. Commands from the person who woke Kirbo get processing priority over background conversation; incomplete requests are checked for a speech pause without repeatedly running full transcription. Short commands such as “pause” and “skip” are retained. Speech pauses end utterances even if the microphone continues sending background noise, and subsequent speech already received during recognition is preserved. Audio older than 60 seconds is ignored so a very old request cannot unexpectedly execute later. Slow processing is separate from the ten-second window for starting a request.
 
 ## Listening behavior and privacy
 

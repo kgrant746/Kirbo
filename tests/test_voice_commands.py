@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import discord
 
-from voice_commands import SAMPLE_SECONDS, SpeechWorker, VoiceCommands, WAKE, parse_command
+from voice_commands import MAX_DECODE_DELAY, SAMPLE_SECONDS, SpeechWorker, VoiceCommands, WAKE, parse_command
 
 
 class ParserTests(unittest.TestCase):
@@ -124,6 +124,62 @@ class ParserTests(unittest.TestCase):
         self.assertNotIn('pause', options.get('initial_prompt', ''))
         self.assertEqual(options['no_repeat_ngram_size'], 3)
 
+    def test_short_pause_command_reaches_whisper(self):
+        emitted, model = Mock(), Mock()
+        model.transcribe.return_value = ([SimpleNamespace(text='Pause.', no_speech_prob=0.01, avg_logprob=-0.1)],
+                                        SimpleNamespace(duration_after_vad=0.25))
+        worker = SpeechWorker(model, emitted)
+        worker.transcribe(dict(pcm=b'\1\0' * 4000, user=1, channel=4, token='pause', last=1), True)
+        self.assertEqual(emitted.call_args.args[2], 'Pause.')
+
+    def test_noise_after_speech_ends_utterance_without_losing_the_next_sentence(self):
+        emitted, model = Mock(), Mock()
+        model.transcribe.return_value = ([SimpleNamespace(text='Hey Kirbo', no_speech_prob=0.01, avg_logprob=-0.1)],
+                                        SimpleNamespace(duration_after_vad=1))
+        worker = SpeechWorker(model, emitted)
+        prefix, later = b'\1\0' * 32000, b'\2\0' * 8000
+        snapshot = dict(pcm=prefix, user=1, channel=4, token='wake', last=10, packet=10, started=8, preview=10, rate=None)
+        worker.speakers[1, 4] = dict(snapshot, pcm=bytearray(prefix + later), packet=10.5)
+        with patch('voice_commands.speech_timing', return_value=(0.1, True)):
+            worker.transcribe(snapshot, False)
+        self.assertTrue(emitted.call_args.args[3], 'A speech pause must finalize even while noise packets continue')
+        worker.trim_finished()
+        remaining = worker.speakers[1, 4]
+        self.assertEqual(remaining['pcm'], later)
+        self.assertNotEqual(remaining['token'], 'wake')
+        self.assertIn('wake', worker.finished)
+
+    def test_old_finish_hint_cannot_trim_a_new_utterance(self):
+        worker = SpeechWorker(Mock(), Mock())
+        worker.speakers[1, 4] = dict(token='new', pcm=bytearray(b'new speech'))
+        worker.finish_hints.put_nowait(((1, 4), 'old', 100))
+        worker.trim_finished()
+        self.assertEqual(worker.speakers[1, 4]['pcm'], b'new speech')
+
+    def test_armed_speaker_does_not_spend_whisper_time_on_incomplete_requests(self):
+        emitted, model = Mock(), Mock()
+        worker = SpeechWorker(model, emitted)
+        now = time.monotonic()
+        worker.prioritize(1, 4, now + 10)
+        speaker = dict(pcm=b'\1\0' * 32000, user=1, channel=4, token='request', last=now, packet=now)
+        with patch('voice_commands.speech_timing', return_value=(0, False)):
+            worker.transcribe(speaker, False)
+        model.transcribe.assert_not_called()
+        emitted.assert_not_called()
+
+    def test_armed_speakers_command_has_priority_over_background_conversation(self):
+        worker = SpeechWorker(Mock(), Mock())
+        worker.jobs['conversation'] = (dict(user=2, channel=4, token='conversation'), True)
+        worker.jobs['command'] = (dict(user=1, channel=4, token='command'), True)
+        worker.prioritize(1, 4, time.monotonic() + 10)
+        seen = []
+        def transcribe(speaker, final):
+            seen.append(speaker['token'])
+            worker.stopped.set()
+        worker.transcribe = transcribe
+        worker.decode()
+        self.assertEqual(seen, ['command'])
+
     def test_slow_recognition_does_not_cut_off_another_speakers_audio(self):
         decoding, release = threading.Event(), threading.Event()
         model = Mock()
@@ -202,11 +258,53 @@ class VoiceCommandTests(unittest.IsolatedAsyncioTestCase):
         await self.drain()
         self.assertEqual(self.music.control.await_count, 1)
 
+    async def test_filler_after_wake_does_not_consume_the_command_window(self):
+        self.say(1, 'Hey Kirbo')
+        self.say(1, 'Uh', token='filler')
+        self.say(1, 'play Gangnam Style', token='command')
+        await self.drain()
+        self.music.add.assert_awaited_once_with('Gangnam Style', self.members[1], 'friend1', False)
+
+    async def test_command_started_in_window_can_finish_after_deadline(self):
+        self.say(1, 'Hey Kirbo')
+        await self.drain()
+        now = time.monotonic()
+        self.service.pending[1]['opened'] = now - 3
+        self.service.pending[1]['expires'] = now - 1
+        saved = dict(name='Christmas', tracks=[{'query': 'song'}])
+        self.music.store.playlist.return_value = saved
+        self.service.transcript(1, 4, 'Play playlist Christmas.', True, 'command', now, dict(started=now - 2))
+        await self.drain()
+        self.music.enqueue_playlist.assert_awaited_once_with(saved['tracks'], self.members[1], 'friend1', False)
+
+    async def test_slow_recognition_does_not_expire_a_command_spoken_in_time(self):
+        self.say(1, 'Hey Kirbo')
+        await self.drain()
+        now = time.monotonic()
+        self.service.pending[1].update(opened=now - 30, expires=now - 17)
+        self.service.transcript(1, 4, 'Play Gangnam Style.', True, 'slow-command', now - 18,
+                                dict(started=now - 20))
+        await self.drain()
+        self.music.add.assert_awaited_once_with('Gangnam Style', self.members[1], 'friend1', False)
+
+    async def test_listening_deadline_allows_the_poyo_to_finish(self):
+        self.say(1, 'Hey Kirbo')
+        await self.drain()
+        self.assertGreater(self.service.pending[1]['expires'] - time.monotonic(), 11.8)
+
+    async def test_audio_ending_before_wake_is_not_a_new_command(self):
+        self.say(1, 'Hey Kirbo')
+        await self.drain()
+        old = self.service.pending[1]['opened'] - 1
+        self.service.transcript(1, 4, 'Stop', True, 'earlier-speech', old, dict(started=old - 1))
+        await self.drain()
+        self.music.control.assert_not_awaited()
+
     async def test_expired_wake_and_stale_audio_do_nothing(self):
         self.say(1, 'Hey Kirbo')
         self.service.pending[1]['expires'] = time.monotonic() - 1
         self.say(1, 'stop', token='late')
-        self.say(2, 'Hey Kirbo stop', token='stale', received=time.monotonic() - 20)
+        self.say(2, 'Hey Kirbo stop', token='stale', received=time.monotonic() - MAX_DECODE_DELAY - 1)
         await self.drain()
         self.music.control.assert_not_awaited()
 

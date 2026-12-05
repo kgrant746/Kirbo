@@ -23,10 +23,21 @@ log = logging.getLogger(__name__)
 WAKE = re.compile(
     r'\b(?:hey|hay)[\s,!.\-]*(?:kirbo|kirby|kerbo|curbo|carbo|kerbal|curb[\s-]+oh|cur[\s-]+bow)\b', re.I)
 WINDOW = 10
+MAX_DECODE_DELAY = 60
+MAX_UTTERANCE = 12
+CUE_SECONDS = 2.1
 MIN_VOICE_LEVEL = 16
 SOUND_NAME = 'Kirbo Poyo'
 SPEECH_PROMPT = 'Kirbo.'
 SAMPLE_SECONDS = 8
+
+
+def speech_timing(samples):
+    """End on a pause in actual speech, even when a microphone keeps sending noise."""
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+    regions = get_speech_timestamps(samples, VadOptions(threshold=0.3, min_silence_duration_ms=500, speech_pad_ms=0))
+    return (regions[0]['start'] / 16000 if regions else None,
+            not regions or len(samples) - regions[-1]['end'] >= 16000 * 0.65)
 
 
 def sample_files(pcm):
@@ -98,6 +109,9 @@ class SpeechWorker(threading.Thread):
         self.speakers = {}
         self.preroll = OrderedDict()
         self.jobs = OrderedDict()
+        self.finish_hints = queue.Queue(maxsize=32)
+        self.finished = deque(maxlen=64)
+        self.priorities = OrderedDict()
         self.job_lock = threading.Condition()
         self.decoder = threading.Thread(target=self.decode, name='kirbo-transcribe', daemon=True)
 
@@ -111,10 +125,22 @@ class SpeechWorker(threading.Thread):
     def transcribe(self, speaker, final):
         import numpy as np
         samples = np.frombuffer(speaker['pcm'], dtype='<i2').astype(np.float32) / 32768
-        if len(samples) < 6400:
+        started = speaker.get('started', speaker['last'])
+        if len(samples) < 1600:
             self.emit(speaker['user'], speaker['channel'], '', final, speaker['token'], speaker['last'],
-                      dict(duration=len(samples) / 16000, speech=0, short=True))
+                      dict(duration=len(samples) / 16000, speech=0, short=True, started=started))
             return
+        duration = len(samples) / 16000
+        speech_start, quiet = speech_timing(samples)
+        ended = not final and quiet
+        if speech_start is not None:
+            started = speaker.get('packet', speaker['last']) - duration + speech_start
+        with self.job_lock:
+            command_window = self.priorities.get((speaker['user'], speaker['channel']), 0)
+        if not final and not ended and speaker['last'] <= command_window:
+            return  # Already awake: wait for the complete request instead of decoding every partial.
+        if len(samples) < 16000:
+            samples = np.pad(samples, (1600, 3200))
         segments, info = self.model.transcribe(
             samples, language='en', beam_size=1, best_of=1, temperature=0,
             condition_on_previous_text=False, vad_filter=True,
@@ -127,8 +153,37 @@ class SpeechWorker(threading.Thread):
         text = ' '.join(s.text.strip() for s in segments
                         if (s.no_speech_prob <= 0.6 or s.avg_logprob >= -1.0)
                         and getattr(s, 'compression_ratio', 0) <= 2.4)
+        if ended:
+            try:
+                self.finish_hints.put_nowait(((speaker['user'], speaker['channel']), speaker['token'], len(speaker['pcm'])))
+            except queue.Full:
+                pass
+        final = final or ended
+        if final:
+            self.finished.append(speaker['token'])
         self.emit(speaker['user'], speaker['channel'], text, final, speaker['token'], speaker['last'],
-                  dict(duration=len(samples) / 16000, speech=getattr(info, 'duration_after_vad', 0), short=False, rejected=rejected))
+                  dict(duration=duration, speech=getattr(info, 'duration_after_vad', 0), short=False,
+                       rejected=rejected, started=started))
+
+    def trim_finished(self):
+        while True:
+            try:
+                key, token, size = self.finish_hints.get_nowait()
+            except queue.Empty:
+                return
+            speaker = self.speakers.get(key)
+            if not speaker or speaker['token'] != token:
+                continue
+            # Recognition runs separately; preserve speech that arrived after its snapshot.
+            remaining = speaker['pcm'][size:]
+            if remaining:
+                self.speakers[key] = dict(speaker, pcm=bytearray(remaining), token=uuid.uuid4().hex,
+                    started=speaker['packet'] - len(remaining) / 32000, preview=speaker['packet'])
+            else:
+                self.speakers.pop(key)
+            self.preroll.pop(key, None)
+            with self.job_lock:
+                self.jobs.pop(token, None)
 
     def finish(self, key):
         speaker = self.speakers.pop(key)
@@ -142,13 +197,29 @@ class SpeechWorker(threading.Thread):
                 self.jobs.popitem(last=False)
             self.job_lock.notify()
 
+    def prioritize(self, user_id, channel_id, until):
+        with self.job_lock:
+            key = user_id, channel_id
+            self.priorities.pop(key, None)
+            if until > 0 and until + MAX_UTTERANCE + MAX_DECODE_DELAY > time.monotonic():
+                self.priorities[key] = until
+                while len(self.priorities) > 32:
+                    self.priorities.popitem(last=False)
+
     def decode(self):
         while not self.stopped.is_set():
             with self.job_lock:
                 if not self.jobs:
                     self.job_lock.wait(timeout=0.1)
                     continue
-                _, (speaker, final) = self.jobs.popitem(last=False)
+                now = time.monotonic()
+                self.priorities = OrderedDict((key, until) for key, until in self.priorities.items()
+                                              if until + MAX_UTTERANCE + MAX_DECODE_DELAY >= now)
+                token = next((token for token, (speaker, _) in self.jobs.items()
+                              if (speaker['user'], speaker['channel']) in self.priorities), next(iter(self.jobs)))
+                speaker, final = self.jobs.pop(token)
+            if speaker['token'] in self.finished:
+                continue
             try:
                 self.transcribe(speaker, final)
             except Exception:
@@ -157,6 +228,7 @@ class SpeechWorker(threading.Thread):
     def run(self):
         self.decoder.start()
         while not self.stopped.is_set():
+            self.trim_finished()
             try:
                 item = self.incoming.get(timeout=0.1)
             except queue.Empty:
@@ -183,7 +255,7 @@ class SpeechWorker(threading.Thread):
                     if speaking or key in self.speakers:
                         if key not in self.speakers and len(self.speakers) < 32:
                             self.speakers[key] = dict(user=user, channel=channel, pcm=bytearray(),
-                                token=uuid.uuid4().hex, last=received, packet=received, preview=received, rate=None)
+                                token=uuid.uuid4().hex, started=received, last=received, packet=received, preview=received, rate=None)
                             # Include quiet consonants immediately before the first louder frame.
                             mono = b''.join(data for data, stamp in recent if received - stamp <= 0.2)
                         speaker = self.speakers.get(key)
@@ -196,11 +268,14 @@ class SpeechWorker(threading.Thread):
                             speaker['packet'] = received
                             if speaking:
                                 speaker['last'] = received
-                            if len(speaker['pcm']) >= 16000 * 2 * 12:
+                            if len(speaker['pcm']) >= 16000 * 2 * MAX_UTTERANCE:
                                 self.finish(key)
-                            elif received - speaker['preview'] >= 1.5:
-                                speaker['preview'] = received
-                                self.schedule(speaker, False)
+                            elif received - speaker['preview'] >= 0.5:
+                                with self.job_lock:
+                                    interval = 0.5 if self.priorities.get(key, 0) >= received else 1.5
+                                if received - speaker['preview'] >= interval:
+                                    speaker['preview'] = received
+                                    self.schedule(speaker, False)
                 for key, speaker in list(self.speakers.items()):
                     if time.monotonic() - speaker['last'] > 0.65:
                         self.finish(key)
@@ -424,13 +499,13 @@ class VoiceCommands:
             check['speech'] = max(check['speech'], (metrics or {}).get('speech', 0))
             check['rejected'] |= (metrics or {}).get('rejected', False)
             check['wake'] |= bool(WAKE.search(text))
-            check['ignored'] |= not member or now - received > WINDOW
+            check['ignored'] |= not member or now - received > MAX_DECODE_DELAY
             if check['audio'] is not None:
                 return  # An opt-in recording test must not execute accidental voice commands.
-        if not member or now - received > WINDOW or user_id in self.busy:
+        if not member or now - received > MAX_DECODE_DELAY or user_id in self.busy:
             return
-        self.pending = {u: p for u, p in self.pending.items() if p['expires'] >= now}
-        self.last_wake = {u: p for u, p in self.last_wake.items() if now - p[1] < 30}
+        self.pending = {u: p for u, p in self.pending.items() if p['expires'] + MAX_UTTERANCE + MAX_DECODE_DELAY >= now}
+        self.last_wake = {u: p for u, p in self.last_wake.items() if now - p[1] < MAX_DECODE_DELAY + MAX_UTTERANCE + WINDOW}
         wake = WAKE.search(text)
         pending = self.pending.get(user_id)
         if wake:
@@ -439,29 +514,45 @@ class VoiceCommands:
                 if previous and now - previous[1] < 2 or len(self.tasks) >= 16:
                     return
                 self.last_wake[user_id] = token, now
-                pending = dict(channel=channel_id, expires=now + WINDOW, token=token)
+                pending = dict(channel=channel_id, expires=now + WINDOW, token=token, opened=now)
                 self.pending[user_id] = pending
                 pending['cue'] = self.spawn(self.cue(user_id, channel_id))
+                if self.worker:
+                    self.worker.prioritize(user_id, channel_id, now + WINDOW + CUE_SECONDS)
             text = text[wake.end():]
-        if not final or not pending or pending['channel'] != channel_id or pending['expires'] < now:
+        started = (metrics or {}).get('started', received)
+        if (not final or not pending or pending['channel'] != channel_id or started > pending['expires']
+                or token != pending['token'] and started < pending['opened']):
             return
         if not text.strip(' \t.,!?'):
             return
         command = parse_command(text)
-        self.pending.pop(user_id, None)
         if command:
+            self.pending.pop(user_id, None)
+            if self.worker:
+                self.worker.prioritize(user_id, channel_id, 0)
             self.busy.add(user_id)
+            log.info('Voice command accepted: action=%s, member=%s', command[0], user_id)
             self.spawn(self.execute(user_id, channel_id, command, pending['cue']))
-        else:
+        elif not pending.get('hinted'):
+            pending['hinted'] = True
             self.spawn(self.reply(channel_id, 'Try “Hey Kirbo, play [song]”, “play playlist [name]”, skip, pause, resume, or stop.'))
+
+    def command_window_after_cue(self, user_id, channel_id):
+        pending = self.pending.get(user_id)
+        if pending and pending['channel'] == channel_id and pending['cue'] is asyncio.current_task():
+            pending['expires'] = max(time.monotonic(), self.last_cue + CUE_SECONDS) + WINDOW
+            if self.worker:
+                self.worker.prioritize(user_id, channel_id, pending['expires'])
 
     async def cue(self, user_id, channel_id):
         async with self.cue_lock:
-            if not self.member(user_id, channel_id) or time.monotonic() - self.last_cue < 2.1:
+            if not self.member(user_id, channel_id) or time.monotonic() - self.last_cue < CUE_SECONDS:
                 check = self.checks.get(user_id)
                 if check and check['channel'] == channel_id:
                     check['cue'] = 'another poyo is already playing' if self.member(user_id, channel_id) else 'you left or became muted'
                     check['done'].set()
+                self.command_window_after_cue(user_id, channel_id)
                 return
             vc = self.music.guild.voice_client
             try:
@@ -480,6 +571,8 @@ class VoiceCommands:
                     check['cue'] = 'failed; check Speak / Use Soundboard and that Kirbo is unmuted and undeafened'
                     check['done'].set()
                 log.exception('Could not play the poyo cue. Check Use Soundboard, Speak, and that Kirbo is not deafened.')
+            finally:
+                self.command_window_after_cue(user_id, channel_id)
 
     async def reply(self, channel_id, message):
         channel = self.bot.get_channel(channel_id)
@@ -518,6 +611,11 @@ class VoiceCommands:
                     await self.music.control(action, actor, member, disconnect=False)
                 else:
                     await self.music.control(action, actor, member)
+            confirmations = {'play': 'Added your song to the queue.', 'playnext': 'Your song will play next.',
+                'playlist': 'Added the playlist to the queue.', 'skip': 'Skipped the song.', 'pause': 'Playback paused.',
+                'resume': 'Playback resumed.', 'stop': 'Music stopped.', 'shuffle': 'Queue shuffled.', 'clear': 'Queue cleared.'}
+            if action in confirmations:
+                await self.reply(channel_id, confirmations[action])
         except ValueError as error:
             await self.reply(channel_id, str(error))
         except Exception:
