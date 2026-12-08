@@ -219,7 +219,7 @@ class VoiceCommandTests(unittest.IsolatedAsyncioTestCase):
         self.guild = SimpleNamespace(id=42, voice_client=self.vc, get_member=self.members.get)
         self.channel.guild = self.guild
         self.music = SimpleNamespace(guild=self.guild, config=SimpleNamespace(GUILD_ID=42),
-            connect_lock=asyncio.Lock(), add=AsyncMock(), control=AsyncMock(), changed=Mock(),
+            connect_lock=asyncio.Lock(), connect=AsyncMock(), add=AsyncMock(), control=AsyncMock(), changed=Mock(),
             enqueue_playlist=AsyncMock(), store=SimpleNamespace(playlist=Mock(return_value=None), playlists=lambda: []))
         self.bot = SimpleNamespace(get_channel=lambda ident: self.channel if ident == 4 else None)
         self.service = VoiceCommands(self.bot, self.music, {3})
@@ -373,11 +373,31 @@ class VoiceCommandTests(unittest.IsolatedAsyncioTestCase):
         sound = SimpleNamespace(name='Kirbo Poyo', available=True)
         self.guild.fetch_soundboard_sounds = AsyncMock(return_value=[sound])
         self.guild.create_soundboard_sound = AsyncMock()
-        self.service.join_occupied = AsyncMock()
+        self.service.listen = AsyncMock()
         with patch('voice_commands.load_model', return_value=Mock()):
             await self.service.prepare()
         self.assertIs(self.service.sound, sound)
         self.guild.create_soundboard_sound.assert_not_awaited()
+        self.service.listen.assert_awaited_once_with(self.vc)
+
+    async def test_members_joining_or_switching_channels_do_not_summon_kirbo(self):
+        self.guild.voice_client = None
+        self.guild.me = object()
+        self.members[1].guild = self.guild
+        for before in (None, SimpleNamespace(id=7)):
+            await self.service.voice_state_update(self.members[1], SimpleNamespace(channel=before),
+                                                  SimpleNamespace(channel=self.channel))
+        self.music.connect.assert_not_awaited()
+
+    async def test_startup_does_not_join_an_occupied_channel(self):
+        self.guild.voice_client = None
+        self.guild.fetch_soundboard_sounds = AsyncMock(return_value=[SimpleNamespace(name='Kirbo Poyo', available=True)])
+        self.service.listen = AsyncMock()
+        with patch('voice_commands.load_model', return_value=Mock()):
+            await self.service.prepare()
+        self.assertTrue(self.service.ready)
+        self.music.connect.assert_not_awaited()
+        self.service.listen.assert_not_awaited()
 
     async def test_private_voice_check_reports_only_requesters_words_and_cue(self):
         result = asyncio.create_task(self.service.check_voice(self.members[1], timeout=1))

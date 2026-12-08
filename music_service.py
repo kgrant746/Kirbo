@@ -239,6 +239,8 @@ class MusicController:
             vc = guild.voice_client
             voice = getattr(member, 'voice', None)
             channel = voice.channel if voice else None
+            if follow and not vc:
+                raise ValueError('Kirbo must already be connected before following a member.')
             if follow and (not isinstance(channel, discord.VoiceChannel) or channel == guild.afk_channel):
                 raise ValueError('The target member has left voice or entered an unavailable channel.')
             if not vc:

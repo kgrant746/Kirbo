@@ -365,21 +365,10 @@ class VoiceCommands:
             self.worker.start()
             self.ready = True
             log.info('Hey Kirbo is ready. Voice recognition runs locally; conversations are not saved.')
-            await self.join_occupied()
+            if self.music.guild.voice_client:
+                await self.listen(self.music.guild.voice_client)
         except Exception:
             log.exception('Voice activation could not start. See VOICE_SETUP.md; normal music commands still work.')
-
-    async def join_occupied(self):
-        if self.music.guild.voice_client:
-            await self.listen(self.music.guild.voice_client)
-            return
-        try:
-            channel = self.music.fallback_voice_channel(self.music.guild)
-            member = next((m for m in channel.members if not m.bot), None)
-            if member:
-                await self.music.connect(member)
-        except (ValueError, discord.DiscordException, OSError):
-            log.exception('Could not join voice for Hey Kirbo. Use /listen in your voice channel.')
 
     async def listen(self, client):
         if not self.ready or not isinstance(client, self.client_type):
@@ -629,14 +618,6 @@ class VoiceCommands:
             return
         if member == member.guild.me and before.channel != after.channel:
             self.pending.clear()
-        if (self.ready and not member.bot and member.id not in self.blacklist and before.channel != after.channel
-                and isinstance(after.channel, discord.VoiceChannel) and after.channel != member.guild.afk_channel
-                and not member.guild.voice_client):
-            try:
-                await self.music.connect(member)
-            except (ValueError, discord.DiscordException, OSError):
-                log.exception('Could not join the occupied voice channel for Hey Kirbo')
-
     async def close(self):
         self.ready = False
         if self.start_task and not self.start_task.done():

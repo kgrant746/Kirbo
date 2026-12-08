@@ -12,7 +12,7 @@ def setup(bot, music, config):
         user_id = config.JOIN_SOUNDBOARD_USER_ID
         sound_id = config.JOIN_SOUNDBOARD_SOUND_ID
         channel = after.channel
-        if (not user_id or not sound_id or member.bot or member.id != user_id
+        if (not user_id or not sound_id or not member.guild.voice_client or member.bot or member.id != user_id
                 or member.guild.id != config.GUILD_ID or before.channel == channel
                 or not isinstance(channel, discord.VoiceChannel) or channel == member.guild.afk_channel):
             return

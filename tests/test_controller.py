@@ -167,6 +167,14 @@ class ControllerCase(unittest.IsolatedAsyncioTestCase):
 
 
 class ControllerTests(ControllerCase):
+    async def test_follow_does_not_reconnect_if_kirbo_disconnected_during_join_event(self):
+        self.guild.voice_client = None
+        channel = SimpleNamespace(connect=AsyncMock())
+        member = SimpleNamespace(voice=SimpleNamespace(channel=channel))
+        with self.assertRaisesRegex(ValueError, 'already be connected'):
+            await self.music.connect(member, follow=True)
+        channel.connect.assert_not_awaited()
+
     async def test_voice_enabled_connection_uses_receive_client_without_self_deafening(self):
         receiver = SimpleNamespace(client_type=object(), listen=AsyncMock())
         self.music.voice_commands = receiver

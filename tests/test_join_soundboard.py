@@ -18,7 +18,8 @@ class JoinSoundboardTests(unittest.IsolatedAsyncioTestCase):
         self.sound = SimpleNamespace(id=456, available=True)
         self.guild = SimpleNamespace(
             id=42, afk_channel=None, get_soundboard_sound=Mock(return_value=self.sound),
-            fetch_soundboard_sound=AsyncMock(return_value=self.sound), voice_client=None,
+            fetch_soundboard_sound=AsyncMock(return_value=self.sound),
+            voice_client=SimpleNamespace(channel=self.channel, is_connected=lambda: True),
             me=SimpleNamespace(voice=SimpleNamespace(deaf=False, self_deaf=False, mute=False, suppress=False)),
         )
         self.member = SimpleNamespace(id=123, bot=False, guild=self.guild,
@@ -33,12 +34,20 @@ class JoinSoundboardTests(unittest.IsolatedAsyncioTestCase):
         self.before = SimpleNamespace(channel=None)
         self.after = SimpleNamespace(channel=self.channel)
 
-    async def test_join_connects_then_uses_discord_soundboard(self):
+    async def test_join_while_kirbo_is_connected_uses_discord_soundboard(self):
         self.bot.add_listener.assert_called_once_with(self.listener, 'on_voice_state_update')
         await self.listener(self.member, self.before, self.after)
         self.music.connect.assert_awaited_once_with(self.member, follow=True)
         self.channel.send_sound.assert_awaited_once_with(self.sound)
         self.music.changed.assert_called_once()
+
+    async def test_target_join_or_move_does_not_summon_disconnected_kirbo(self):
+        self.guild.voice_client = None
+        for before in (None, Mock(spec=discord.VoiceChannel)):
+            await self.listener(self.member, SimpleNamespace(channel=before), self.after)
+        self.music.connect.assert_not_awaited()
+        self.channel.send_sound.assert_not_awaited()
+        self.guild.get_soundboard_sound.assert_not_called()
 
     async def test_mute_changes_leaves_and_other_members_do_not_trigger(self):
         for before, after in ((self.channel, self.channel), (self.channel, None)):
